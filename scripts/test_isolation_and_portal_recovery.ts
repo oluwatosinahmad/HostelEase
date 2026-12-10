@@ -253,8 +253,8 @@ async function runTests() {
 
   assert(adminCfg.title === 'Admin Command Portal' && adminCfg.portalView === 'admin-portal', 'Admin maps to Admin Command Portal & admin-portal');
   assert(studentCfg.title === 'Student Portal' && studentCfg.portalView === 'student-dashboard' && !studentCfg.errorMessage.toLowerCase().includes('admin'), 'Student maps to Student Portal & student-dashboard (never Admin error text)');
-  assert(agentCfg.title === 'Agent Management Center' && agentCfg.portalView === 'provider-portal' && !agentCfg.errorMessage.toLowerCase().includes('admin'), 'Agent (PROVIDER) maps to Agent Management Center & provider-portal');
-  assert(agentAliasCfg.title === 'Agent Management Center' && agentAliasCfg.portalView === 'provider-portal', 'Agent (AGENT alias) maps to Agent Management Center & provider-portal');
+  assert(agentCfg.title === 'Agent Portal' && agentCfg.portalView === 'provider-portal' && !agentCfg.errorMessage.toLowerCase().includes('admin'), 'Agent (PROVIDER) maps to Agent Portal & provider-portal');
+  assert(agentAliasCfg.title === 'Agent Portal' && agentAliasCfg.portalView === 'provider-portal', 'Agent (AGENT alias) maps to Agent Portal & provider-portal');
 
   // Strict authorization checks
   assert(isPortalViewAuthorizedForRole('admin-portal', adminUser) === true, 'Admin is authorized for admin-portal');
@@ -314,6 +314,48 @@ async function runTests() {
     resetKey: 'admin-portal-user-admin-1-ADMIN-0'
   });
   assert(switchEb.state.hasError === false, 'ErrorBoundary automatically clears stale error state when user/portal resetKey changes');
+
+  // Verify createRetryableLazy genuinely re-executes importer when retryKey increments (no permanent rejection lock)
+  const { createRetryableLazy } = await import('../src/utils/lazyWithRetry');
+  let importCalls = 0;
+  const FakePortal: React.FC<{ label: string }> = ({ label }) => React.createElement('div', null, label);
+  const RetryableFakePortal = createRetryableLazy(
+    async () => {
+      importCalls++;
+      if (importCalls <= 2) {
+        throw new Error(`Simulated chunk failure #${importCalls}`);
+      }
+      return { default: FakePortal };
+    },
+    { retries: 0, delayMs: 1, allowAutoReload: false }
+  );
+
+  // Attempt 0 (fails)
+  const el0: any = RetryableFakePortal({ label: 'Loaded', retryKey: 0 });
+  const lazy0 = el0.type;
+  assert(typeof lazy0?._init === 'function', 'createRetryableLazy returns a React.lazy element on initial render');
+  let threw0 = false;
+  try { await lazy0._payload._result(); } catch { threw0 = true; }
+  assert(threw0 && importCalls === 1, 'Initial chunk load failure throws cleanly (attempt 1)');
+
+  // Attempt 1 (repeated failure after Try Again #1 — MUST create a new React.lazy instance)
+  const el1: any = RetryableFakePortal({ label: 'Loaded', retryKey: 1 });
+  const lazy1 = el1.type;
+  assert(lazy1 !== lazy0, 'Incrementing retryKey creates a brand-new React.lazy wrapper (defeats permanent rejection cache)');
+  let threw1 = false;
+  try { await lazy1._payload._result(); } catch { threw1 = true; }
+  assert(threw1 && importCalls === 2, 'Repeated failure re-executes dynamic import cleanly (attempt 2)');
+
+  // Attempt 2 (succeeds after Try Again #2)
+  const el2: any = RetryableFakePortal({ label: 'Recovered Portal', retryKey: 2 });
+  const lazy2 = el2.type;
+  const mod2 = await lazy2._payload._result();
+  assert(mod2.default === FakePortal && importCalls === 3, 'Try Again succeeds after transient failures and resolves component');
+
+  // Subsequent render uses cached component directly (no extra import call)
+  const el3: any = RetryableFakePortal({ label: 'Cached Render', retryKey: 2 });
+  const renderedCached = renderToStaticMarkup(el3);
+  assert(renderedCached.includes('Cached Render') && importCalls === 3, 'Resolved portal component is cached for instant subsequent renders');
 
   console.log('\n=======================================================================');
   console.log(`🏁 COMPLETE ISOLATION & PORTAL RECOVERY AUDIT: ${passed} PASSED, ${failed} FAILED`);

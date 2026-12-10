@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types/hostelEase';
+import { getDefaultPortalViewForUser } from '../utils/portalRouting';
 
 const PRESET_STUDENT_AVATARS = [
   { id: 'av-1', url: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80', label: 'Female 1' },
@@ -197,10 +198,8 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
       setSubmitting(false);
       if (onSuccess) onSuccess(authedUser);
 
-      // Route by role
-      if (authedUser.role === 'PROVIDER') onNavigate('provider-portal');
-      else if (authedUser.role === 'ADMIN') onNavigate('admin-portal');
-      else onNavigate('student-dashboard');
+      // Route by verified canonical role
+      onNavigate(getDefaultPortalViewForUser(authedUser));
     } catch (err: any) {
       setSubmitting(false);
       const errMsg = err.message || 'Authentication failed. Please check your email and password.';
@@ -258,13 +257,7 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
 
       if (res.user) {
         if (onSuccess) onSuccess(res.user);
-        if (res.user.role === 'PROVIDER' || res.user.role === 'AGENT' || res.user.role === 'LANDLORD') {
-          onNavigate('provider-portal');
-        } else if (res.user.role === 'ADMIN') {
-          onNavigate('admin-portal');
-        } else {
-          onNavigate('student-dashboard');
-        }
+        onNavigate(getDefaultPortalViewForUser(res.user));
       }
     } catch (err: any) {
       setSubmitting(false);

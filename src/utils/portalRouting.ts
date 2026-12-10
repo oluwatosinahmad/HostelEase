@@ -52,7 +52,7 @@ export function getPortalConfigForRole(userOrRole?: any): PortalErrorConfig {
     return {
       role: 'PROVIDER',
       portalView: 'provider-portal',
-      title: 'Agent Management Center',
+      title: 'Agent Portal',
       loadingLabel: 'Loading agent portal...',
       errorMessage: 'Unable to load your agent portal right now. Please try again.',
       retryLabel: 'Try Again',

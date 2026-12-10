@@ -69,7 +69,7 @@ import { MorePageView } from './components/MorePageView';
 import { safeStorage } from './utils/safeStorage';
 import { DEFAULT_PROPERTIES } from './services/offlineFallback';
 import { ScrollReveal } from './components/ScrollReveal';
-import { lazyWithRetry } from './utils/lazyWithRetry';
+import { lazyWithRetry, createRetryableLazy } from './utils/lazyWithRetry';
 import {
   getPortalConfigForRole,
   getDefaultPortalViewForUser,
@@ -77,12 +77,12 @@ import {
 } from './utils/portalRouting';
 import { clearApiSessionCaches } from './services/api';
 
-// Dynamic Code Splitting with automatic retry for heavy portals & views
-const AdminPortal = lazyWithRetry(() => import('./components/AdminPortal').then(m => ({ default: m.AdminPortal })));
-const ProviderPortal = lazyWithRetry(() => import('./components/ProviderPortal').then(m => ({ default: m.ProviderPortal })));
+// Dynamic Code Splitting with retry-aware reloadable wrappers for heavy portals
+const AdminPortal = createRetryableLazy(() => import('./components/AdminPortal').then(m => ({ default: m.AdminPortal })));
+const ProviderPortal = createRetryableLazy(() => import('./components/ProviderPortal').then(m => ({ default: m.ProviderPortal })));
 const CampusMapExplorer = lazyWithRetry(() => import('./components/CampusMapExplorer').then(m => ({ default: m.CampusMapExplorer })));
 const HostelComparisonModal = lazyWithRetry(() => import('./components/HostelComparisonModal').then(m => ({ default: m.HostelComparisonModal })));
-const StudentDashboard = lazyWithRetry(() => import('./components/StudentDashboard').then(m => ({ default: m.StudentDashboard })));
+const StudentDashboard = createRetryableLazy(() => import('./components/StudentDashboard').then(m => ({ default: m.StudentDashboard })));
 const StudentInspectionCenter = lazyWithRetry(() => import('./components/StudentInspectionCenter').then(m => ({ default: m.StudentInspectionCenter })));
 const StudentBookingDashboard = lazyWithRetry(() => import('./components/StudentBookingDashboard').then(m => ({ default: m.StudentBookingDashboard })));
 const ProviderBookingDashboard = lazyWithRetry(() => import('./components/ProviderBookingDashboard').then(m => ({ default: m.ProviderBookingDashboard })));
@@ -695,8 +695,9 @@ function MainApp() {
     }
   }, [refreshSession, user]);
 
-  const activePortalConfig = getPortalConfigForRole(user);
-  const portalErrorResetKey = `${currentView}-${user?.id || 'guest'}-${activePortalConfig.role}-${portalRetryNonce}`;
+  const effectivePortalUser = user || safeStorage.getJSON<any | null>('hostel_ease_user', null);
+  const activePortalConfig = getPortalConfigForRole(effectivePortalUser);
+  const portalErrorResetKey = `${currentView}-${effectivePortalUser?.id || 'guest'}-${activePortalConfig.role}-${portalRetryNonce}`;
 
   // Intelligent Portal Chunk Pre-warming: Preload code-split portal chunks so navigation opens in 0ms
   useEffect(() => {
@@ -983,25 +984,6 @@ function MainApp() {
       window.removeEventListener('hostel_ease_open_conversation', handleOpenConvEvent);
     };
   }, []);
-
-  // Strict Role Route Guards: Block Students & Agents from navigating to Admin Portal
-  useEffect(() => {
-    if (currentView === 'admin-portal') {
-      if (isAuthenticated && isStudent) {
-        setCurrentView('student-dashboard');
-        try {
-          window.history.replaceState({ view: 'student-dashboard' }, '', '#student-dashboard');
-        } catch {}
-        showToast('Access denied: Student accounts are not authorized to access the Admin Portal.', 'error');
-      } else if (isAuthenticated && isProvider) {
-        setCurrentView('provider-portal');
-        try {
-          window.history.replaceState({ view: 'provider-portal' }, '', '#provider-portal');
-        } catch {}
-        showToast('Access denied: Agent accounts are not authorized to access the Admin Portal.', 'error');
-      }
-    }
-  }, [currentView, isAuthenticated, isStudent, isProvider]);
 
   // Real-time Platform-wide authenticated presence heartbeat & connectivity tracker
   useEffect(() => {
@@ -2073,7 +2055,7 @@ function MainApp() {
               </div>
               <h2 className="text-xl font-black text-slate-900 dark:text-white">Agent Account Detected</h2>
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                You are logged in as an Agent. Please visit your Agent Management Portal to manage your hostels, bookings, and inspections.
+                You are logged in as an Agent. Please visit your Agent Portal to manage your hostels, bookings, and inspections.
               </p>
               <button
                 onClick={() => {
@@ -2083,6 +2065,25 @@ function MainApp() {
                 className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow transition-colors"
               >
                 Go to Agent Portal
+              </button>
+            </div>
+          ) : isAdmin ? (
+            <div className="max-w-md mx-auto my-20 p-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-xl text-center space-y-4">
+              <div className="w-16 h-16 rounded-2xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400 flex items-center justify-center mx-auto border border-purple-200 dark:border-purple-800 shadow-inner">
+                <ShieldCheck className="w-8 h-8" />
+              </div>
+              <h2 className="text-xl font-black text-slate-900 dark:text-white">Admin Account Detected</h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                You are logged in as an Administrator. Redirecting you to the Admin Command Portal.
+              </p>
+              <button
+                onClick={() => {
+                  setCurrentView('admin-portal');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="w-full py-3 bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs rounded-xl shadow transition-colors"
+              >
+                Go to Admin Command Portal
               </button>
             </div>
           ) : isLoading && !user ? (
@@ -2111,8 +2112,10 @@ function MainApp() {
               key={`student-portal-eb-${portalErrorResetKey}`}
               resetKey={portalErrorResetKey}
               isolated
-              title="Student Portal"
-              message="Unable to load your student portal right now. Please try again."
+              portalRole={activePortalConfig.role}
+              title={activePortalConfig.title}
+              message={activePortalConfig.errorMessage}
+              retryLabel={activePortalConfig.retryLabel}
               onRetry={handlePortalRetry}
               onReturnHome={() => setCurrentView('home')}
             >
@@ -2120,12 +2123,13 @@ function MainApp() {
                 fallback={
                   <div className="flex-1 flex flex-col items-center justify-center min-h-[50vh] p-8">
                     <HostelEaseBrandedLoader />
-                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">Loading student portal...</p>
+                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">{activePortalConfig.loadingLabel}</p>
                   </div>
                 }
               >
                 <StudentDashboard
                   key={`student-dashboard-${user?.id || 'anon'}-${portalRetryNonce}`}
+                  retryKey={portalRetryNonce}
                   areas={areas}
                   initialTab={studentDashboardTab}
                   onNavigateToSearch={() => {
@@ -2219,8 +2223,10 @@ function MainApp() {
               key={`agent-portal-eb-${portalErrorResetKey}`}
               resetKey={portalErrorResetKey}
               isolated
-              title="Agent Management Center"
-              message="Unable to load your agent portal right now. Please try again."
+              portalRole={activePortalConfig.role}
+              title={activePortalConfig.title}
+              message={activePortalConfig.errorMessage}
+              retryLabel={activePortalConfig.retryLabel}
               onRetry={handlePortalRetry}
               onReturnHome={() => setCurrentView('home')}
             >
@@ -2228,12 +2234,13 @@ function MainApp() {
                 fallback={
                   <div className="flex-1 flex flex-col items-center justify-center min-h-[50vh] p-8">
                     <HostelEaseBrandedLoader />
-                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">Loading agent portal...</p>
+                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">{activePortalConfig.loadingLabel}</p>
                   </div>
                 }
               >
                 <ProviderPortal
                   key={`provider-portal-${user?.id || 'anon'}-${portalRetryNonce}`}
+                  retryKey={portalRetryNonce}
                   areas={areas}
                   onOpenConversation={handleOpenConversation}
                   onShowToast={showToast}
@@ -2255,16 +2262,17 @@ function MainApp() {
                 <span>Access Restricted</span>
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                This account is not authorized to access the Agent Management Center. Please log in with a verified Agent account.
+                This account is not authorized to access the Agent Portal. Please log in with a verified Agent account.
               </p>
               <button
                 onClick={() => {
-                  setCurrentView('home');
+                  const target = isAuthenticated ? activePortalConfig.portalView : 'home';
+                  setCurrentView(target);
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow transition-colors"
               >
-                Return to Home
+                {isAuthenticated ? activePortalConfig.returnToPortalLabel : 'Return to Home'}
               </button>
             </div>
           )
@@ -2277,8 +2285,10 @@ function MainApp() {
               key={`admin-portal-eb-${portalErrorResetKey}`}
               resetKey={portalErrorResetKey}
               isolated
-              title="Admin Command Portal"
-              message="Unable to load the admin portal right now. Please try again."
+              portalRole={activePortalConfig.role}
+              title={activePortalConfig.title}
+              message={activePortalConfig.errorMessage}
+              retryLabel={activePortalConfig.retryLabel}
               onRetry={handlePortalRetry}
               onReturnHome={() => setCurrentView('home')}
             >
@@ -2286,12 +2296,13 @@ function MainApp() {
                 fallback={
                   <div className="flex-1 flex flex-col items-center justify-center min-h-[50vh] p-8">
                     <HostelEaseBrandedLoader />
-                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">Loading admin command portal...</p>
+                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">{activePortalConfig.loadingLabel}</p>
                   </div>
                 }
               >
                 <AdminPortal
                   key={`admin-portal-${user?.id || 'anon'}-${portalRetryNonce}`}
+                  retryKey={portalRetryNonce}
                   areas={areas}
                   onShowToast={showToast}
                   onNavigateView={setCurrentView}
@@ -2514,14 +2525,8 @@ function MainApp() {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
               onSuccess={(verifiedUser) => {
-                const targetRole = verifiedUser?.role || user?.role;
-                if (targetRole === 'PROVIDER' || (targetRole as string) === 'AGENT') {
-                  setCurrentView('provider-portal');
-                } else if (targetRole === 'ADMIN') {
-                  setCurrentView('admin-portal');
-                } else {
-                  setCurrentView('student-dashboard');
-                }
+                const effectiveUser = verifiedUser || user || safeStorage.getJSON<any | null>('hostel_ease_user', null);
+                setCurrentView(getDefaultPortalViewForUser(effectiveUser));
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
             />
@@ -2736,14 +2741,8 @@ function MainApp() {
           const userName = authedUser?.fullName || authedUser?.name || (authedUser?.email ? authedUser.email.split('@')[0] : '');
           const welcomeMsg = userName ? `Welcome to HostelEase, ${userName}!` : 'Welcome to HostelEase!';
           showToast(welcomeMsg, 'success');
-          const targetRole = authedUser?.role || (safeStorage.getJSON<any | null>('hostel_ease_user', null)?.role || 'STUDENT');
-          if (targetRole === 'ADMIN') {
-            setCurrentView('admin-portal');
-          } else if (targetRole === 'PROVIDER' || targetRole === 'AGENT' || targetRole === 'LANDLORD') {
-            setCurrentView('provider-portal');
-          } else {
-            setCurrentView('student-dashboard');
-          }
+          const effectiveUser = authedUser || safeStorage.getJSON<any | null>('hostel_ease_user', null);
+          setCurrentView(getDefaultPortalViewForUser(effectiveUser));
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
       />
@@ -2868,12 +2867,14 @@ function MainApp() {
 
 function RoleAwareRootBoundary({ children }: { children: React.ReactNode }) {
   const { user, refreshSession } = useAuth();
-  const portalConfig = getPortalConfigForRole(user);
+  const effectiveUser = user || safeStorage.getJSON<any | null>('hostel_ease_user', null);
+  const portalConfig = getPortalConfigForRole(effectiveUser);
 
   const handleRootRetry = async () => {
     clearApiSessionCaches();
     const refreshed = await refreshSession();
-    const resolved = getPortalConfigForRole(refreshed || user);
+    const resolvedUser = refreshed || user || safeStorage.getJSON<any | null>('hostel_ease_user', null);
+    const resolved = getPortalConfigForRole(resolvedUser);
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem('hostel_ease_current_view', resolved.portalView);
@@ -2885,9 +2886,11 @@ function RoleAwareRootBoundary({ children }: { children: React.ReactNode }) {
 
   return (
     <ErrorBoundary
-      resetKey={`${user?.id || 'guest'}-${portalConfig.role}`}
+      resetKey={`${effectiveUser?.id || 'guest'}-${portalConfig.role}`}
+      portalRole={portalConfig.role}
       title={portalConfig.title}
       message={portalConfig.errorMessage}
+      retryLabel={portalConfig.retryLabel}
       onRetry={handleRootRetry}
     >
       {children}

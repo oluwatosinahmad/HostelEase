@@ -5721,11 +5721,23 @@ export const api = {
     async getTickets(): Promise<{ tickets: any[] }> {
       const currentUser = getCurrentUser();
       if (!currentUser) return { tickets: [] };
-      const res = await fetch(`${API_BASE}/maintenance/tickets`, {
-        headers: getAuthHeader()
-      });
-      const data = await handleResponse<{ tickets?: any[] }>(res);
-      const rawTickets = Array.isArray(data?.tickets) ? data.tickets : [];
+      let rawTickets: any[] = [];
+      try {
+        const res = await fetch(`${API_BASE}/maintenance/tickets`, {
+          headers: getAuthHeader()
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json();
+          rawTickets = Array.isArray(data?.tickets) ? data.tickets : [];
+        } else {
+          const localTickets = safeStorage.getJSON<any[]>('hostel_ease_maintenance_tickets', []);
+          rawTickets = Array.isArray(localTickets) ? localTickets : [];
+        }
+      } catch {
+        const localTickets = safeStorage.getJSON<any[]>('hostel_ease_maintenance_tickets', []);
+        rawTickets = Array.isArray(localTickets) ? localTickets : [];
+      }
       const role = String(currentUser.role || '').toUpperCase();
       if (role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'OWNER') {
         return { tickets: rawTickets };

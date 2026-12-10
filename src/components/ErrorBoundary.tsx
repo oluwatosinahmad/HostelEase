@@ -5,6 +5,9 @@ interface Props {
   children: ReactNode;
   title?: string;
   message?: string;
+  portalRole?: string;
+  retryLabel?: string;
+  returnHomeLabel?: string;
   isolated?: boolean;
   resetKey?: string | number;
   onRetry?: () => void | Promise<void>;
@@ -63,6 +66,9 @@ export class ErrorBoundary extends Component<Props, State> {
   private handleReturnHome = () => {
     try {
       localStorage.setItem('hostel_ease_current_view', 'home');
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({ view: 'home' }, '', '/');
+      }
     } catch {}
     this.setState({ hasError: false, error: null, isRetrying: false });
 
@@ -81,11 +87,18 @@ export class ErrorBoundary extends Component<Props, State> {
       const {
         title = 'Something went wrong',
         message = "We couldn't load this page right now. Please try again in a moment.",
+        portalRole,
+        retryLabel = 'Try Again',
+        returnHomeLabel = 'Return Home',
         isolated = false
       } = this.props;
 
       const content = (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 max-w-md w-full text-center space-y-5 shadow-xl transition-all animate-in fade-in duration-200">
+        <div
+          data-testid="portal-error-screen"
+          data-portal-role={portalRole || 'GENERIC'}
+          className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 max-w-md w-full text-center space-y-5 shadow-xl transition-all animate-in fade-in duration-200"
+        >
           {/* Friendly Branded Icon */}
           <div className="w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-100 dark:border-emerald-900/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto shadow-xs">
             <AlertCircle className="w-7 h-7" />
@@ -110,7 +123,7 @@ export class ErrorBoundary extends Component<Props, State> {
               className="flex-1 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs active:scale-95"
             >
               <RefreshCw className={`w-4 h-4 ${this.state.isRetrying ? 'animate-spin' : ''}`} />
-              <span>{this.state.isRetrying ? 'Retrying...' : 'Try Again'}</span>
+              <span>{this.state.isRetrying ? 'Retrying...' : retryLabel}</span>
             </button>
             <button
               type="button"
@@ -118,7 +131,7 @@ export class ErrorBoundary extends Component<Props, State> {
               className="flex-1 py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer border border-slate-200/60 dark:border-slate-700/60 active:scale-95"
             >
               <Home className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <span>Return Home</span>
+              <span>{returnHomeLabel}</span>
             </button>
           </div>
         </div>

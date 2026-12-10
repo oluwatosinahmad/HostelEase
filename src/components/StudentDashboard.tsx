@@ -120,7 +120,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onOpenWomenSection,
   onShowToast
 }) => {
-  const { user, loginDemo } = useAuth();
+  const { user, loginDemo, refreshSession } = useAuth();
   
   // Dashboard Sub-tabs
   type SubTab = 'overview' | 'bookings' | 'inspections' | 'shortlist' | 'preferences' | 'search_history' | 'profile_security';
@@ -647,17 +647,47 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   if (loading || !dashboardData) {
     if (error && !dashboardData) {
       return (
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
-          <div className="p-6 bg-red-50 border border-red-200 rounded-3xl text-center space-y-3">
-            <AlertCircle className="w-8 h-8 text-red-600 mx-auto" />
-            <h2 className="text-base font-bold text-red-950">Unable to load student hub</h2>
-            <p className="text-xs text-red-700">{error}</p>
-            <button
-              onClick={loadDashboard}
-              className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl shadow cursor-pointer transition-colors"
-            >
-              Retry Loading
-            </button>
+        <div className="max-w-md mx-auto px-4 py-12">
+          <div
+            data-testid="portal-error-screen"
+            data-portal-role="STUDENT"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 text-center space-y-5 shadow-xl"
+          >
+            <div className="w-14 h-14 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-100 dark:border-emerald-900/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
+              <AlertCircle className="w-7 h-7" />
+            </div>
+            <div className="space-y-2">
+              <h2 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">Student Portal</h2>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                Unable to load your student portal right now. Please try again.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  await refreshSession();
+                  await loadDashboard();
+                }}
+                className="flex-1 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Try Again</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    localStorage.setItem('hostel_ease_current_view', 'home');
+                    window.history.replaceState({ view: 'home' }, '', '/');
+                  } catch {}
+                  window.dispatchEvent(new CustomEvent('hostel_ease_navigate', { detail: 'home' }));
+                }}
+                className="flex-1 py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer border border-slate-200/60 dark:border-slate-700/60"
+              >
+                <span>Return Home</span>
+              </button>
+            </div>
           </div>
         </div>
       );
