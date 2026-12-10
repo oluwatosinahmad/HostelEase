@@ -75,7 +75,13 @@ function parseAuth(req: Request): any | null {
             id: parsed.sub || parsed.id || `u-${Date.now()}`,
             email: parsed.email || 'user@hostelease.ng',
             role: parsed.role || 'STUDENT',
-            fullName: parsed.fullName || parsed.name || 'User'
+            fullName: parsed.fullName || parsed.name || 'User',
+            phone: parsed.phone || '',
+            department: parsed.department || '',
+            level: parsed.level || '',
+            matricNo: parsed.matricNo || '',
+            gender: parsed.gender || 'ANY',
+            avatarUrl: parsed.avatarUrl || parsed.avatar_url || ''
           };
         }
       }
@@ -427,7 +433,11 @@ export default {
             email: user.email,
             phone: user.phone || '',
             role: user.role || 'STUDENT',
-            avatarUrl: user.avatarUrl || '',
+            avatarUrl: user.avatarUrl || user.avatar_url || '',
+            department: user.department || user.studentDetails?.department || '',
+            level: user.level || user.studentDetails?.level || '',
+            matricNo: user.matricNo || user.studentDetails?.matricNo || '',
+            gender: user.gender || 'ANY',
             isVerified: true,
             emailVerified: 1
           }
@@ -487,7 +497,57 @@ export default {
     if (pathname === '/api/auth/me' && request.method === 'GET') {
       const user = parseAuth(request);
       if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
-      return jsonResponse({ user });
+      return jsonResponse({
+        user: {
+          ...user,
+          avatarUrl: user.avatarUrl || user.avatar_url || ''
+        }
+      });
+    }
+
+    if ((pathname === '/api/student/profile' || pathname === '/api/auth/profile') && request.method === 'PUT') {
+      const authUser = parseAuth(request);
+      if (!authUser) return jsonResponse({ error: 'Unauthorized' }, 401);
+      try {
+        const body = await request.json() as any;
+        const target = edgeUsers.find(
+          u => u.id === authUser.id || (authUser.email && u.email?.toLowerCase() === authUser.email.toLowerCase())
+        );
+        const updatedFields = {
+          ...(body.fullName !== undefined ? { fullName: String(body.fullName).trim() } : {}),
+          ...(body.phone !== undefined ? { phone: String(body.phone).trim() } : {}),
+          ...(body.department !== undefined ? { department: String(body.department).trim() } : {}),
+          ...(body.level !== undefined ? { level: String(body.level).trim() } : {}),
+          ...(body.matricNo !== undefined ? { matricNo: String(body.matricNo).trim() } : {}),
+          ...(body.gender !== undefined ? { gender: body.gender } : {}),
+          ...(body.avatarUrl !== undefined ? { avatarUrl: typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : '' } : {}),
+          updated_at: new Date().toISOString()
+        };
+
+        let mergedUser: any;
+        if (target) {
+          Object.assign(target, updatedFields);
+          mergedUser = {
+            ...target,
+            avatarUrl: target.avatarUrl || ''
+          };
+        } else {
+          mergedUser = {
+            ...authUser,
+            ...updatedFields,
+            avatarUrl: updatedFields.avatarUrl !== undefined ? updatedFields.avatarUrl : (authUser.avatarUrl || '')
+          };
+          edgeUsers.unshift(mergedUser);
+        }
+
+        return jsonResponse({
+          success: true,
+          message: 'Student profile updated successfully',
+          user: mergedUser
+        });
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
     }
 
     // 5. 4K VIDEO TOUR SYSTEM & AUDIT WORKFLOW

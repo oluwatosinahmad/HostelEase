@@ -2106,10 +2106,54 @@ export const api = {
 
         if (res.ok) {
           const json = await res.json();
-          console.log(`[AUTH_SUCCESS] Authenticated ${json.user?.email} (${json.user?.role})`);
-          safeStorage.setItem('hostel_ease_token', json.token, true);
-          safeStorage.setJSON('hostel_ease_user', json.user, true);
-          setActiveAuthToken(json.token);
+          if (json.user) {
+            const rawAvatar = json.user.avatarUrl || json.user.avatar_url || '';
+            const regList = getLocalRegisteredUsers();
+            const sameLocalUser = regList.find(
+              u =>
+                (json.user.email && u.email?.toLowerCase() === json.user.email.toLowerCase()) ||
+                (json.user.id && u.id === json.user.id)
+            );
+            const hasPendingLocalProfile = Boolean(sameLocalUser && sameLocalUser.localProfilePendingSync);
+            const resolvedAvatar = hasPendingLocalProfile
+              ? (sameLocalUser.avatarUrl ?? '')
+              : (rawAvatar || sameLocalUser?.avatarUrl || sameLocalUser?.studentDetails?.avatarUrl || '');
+            const normalizedUser = {
+              ...json.user,
+              ...(hasPendingLocalProfile ? {
+                fullName: sameLocalUser.fullName || json.user.fullName,
+                phone: sameLocalUser.phone ?? json.user.phone,
+                department: sameLocalUser.department || json.user.department || '',
+                level: sameLocalUser.level || json.user.level || '',
+                matricNo: sameLocalUser.matricNo || json.user.matricNo || '',
+                gender: sameLocalUser.gender || json.user.gender || 'ANY',
+                localProfilePendingSync: true
+              } : {}),
+              avatarUrl: resolvedAvatar,
+              department: (hasPendingLocalProfile ? sameLocalUser.department : json.user.department) || sameLocalUser?.department || sameLocalUser?.studentDetails?.department || '',
+              level: (hasPendingLocalProfile ? sameLocalUser.level : json.user.level) || sameLocalUser?.level || sameLocalUser?.studentDetails?.level || '',
+              matricNo: (hasPendingLocalProfile ? sameLocalUser.matricNo : json.user.matricNo) || sameLocalUser?.matricNo || sameLocalUser?.studentDetails?.matricNo || ''
+            };
+            json.user = normalizedUser;
+            console.log(`[AUTH_SUCCESS] Authenticated ${normalizedUser.email} (${normalizedUser.role})`);
+            safeStorage.setItem('hostel_ease_token', json.token, true);
+            safeStorage.setJSON('hostel_ease_user', normalizedUser, true);
+            setActiveAuthToken(json.token);
+            if (normalizedUser.email) {
+              const updatedList = [
+                { ...(sameLocalUser || {}), ...normalizedUser },
+                ...regList.filter(
+                  u =>
+                    !(normalizedUser.email && u.email?.toLowerCase() === normalizedUser.email.toLowerCase()) &&
+                    !(normalizedUser.id && u.id === normalizedUser.id)
+                )
+              ];
+              saveLocalRegisteredUsers(updatedList);
+            }
+          } else {
+            safeStorage.setItem('hostel_ease_token', json.token, true);
+            setActiveAuthToken(json.token);
+          }
           syncCloudProperties().catch(() => {});
           return json;
         }
@@ -2180,7 +2224,30 @@ export const api = {
         if (res.ok) {
           const json = await res.json();
           if (json.user) {
-            safeStorage.setJSON('hostel_ease_user', json.user, true);
+            const isSameStoredUser = Boolean(
+              stored &&
+              ((json.user.id && stored.id === json.user.id) ||
+               (json.user.email && stored.email?.toLowerCase() === json.user.email.toLowerCase()))
+            );
+            const serverAvatar = json.user.avatarUrl || json.user.avatar_url || '';
+            const hasPendingLocalProfile = Boolean(isSameStoredUser && stored?.localProfilePendingSync);
+            const mergedUser = {
+              ...(isSameStoredUser ? stored : {}),
+              ...json.user,
+              ...(hasPendingLocalProfile ? {
+                fullName: stored.fullName || json.user.fullName,
+                phone: stored.phone ?? json.user.phone,
+                avatarUrl: stored.avatarUrl ?? '',
+                localProfilePendingSync: true
+              } : {
+                avatarUrl: serverAvatar || (isSameStoredUser ? (stored?.avatarUrl || '') : '')
+              }),
+              department: (hasPendingLocalProfile ? stored?.department : json.user.department) || (isSameStoredUser ? (stored?.department || stored?.studentDetails?.department || '') : ''),
+              level: (hasPendingLocalProfile ? stored?.level : json.user.level) || (isSameStoredUser ? (stored?.level || stored?.studentDetails?.level || '') : ''),
+              matricNo: (hasPendingLocalProfile ? stored?.matricNo : json.user.matricNo) || (isSameStoredUser ? (stored?.matricNo || stored?.studentDetails?.matricNo || '') : '')
+            };
+            json.user = mergedUser;
+            safeStorage.setJSON('hostel_ease_user', mergedUser, true);
             if (token) setActiveAuthToken(token);
           }
           return json;
@@ -6446,6 +6513,16 @@ Hello Agent, a student has booked your accommodation under our standard 5% commi
         if (res.ok && contentType.includes('application/json')) {
           const json = await res.json();
           if (json && json.summary && json.user) {
+            const stored = safeStorage.getJSON<any | null>('hostel_ease_user', null);
+            const isSameUser = Boolean(
+              stored &&
+              ((json.user.id && stored.id === json.user.id) ||
+               (json.user.email && stored.email?.toLowerCase() === json.user.email.toLowerCase()))
+            );
+            json.user = {
+              ...json.user,
+              avatarUrl: json.user.avatarUrl || json.user.avatar_url || (isSameUser ? (stored?.avatarUrl || '') : '')
+            };
             return json;
           }
         }
@@ -6620,7 +6697,7 @@ Hello Agent, a student has booked your accommodation under our standard 5% commi
           actionType: 'VIEW_INSPECTIONS',
           inspectionId: firstInsp.id
         }] : [],
-        recentMessages: (await api.messages.getConversations()).conversations.slice(0, 3).map(c => ({
+        recentMessages: ((await api.messages.getConversations().catch(() => ({ conversations: [] }))).conversations || []).slice(0, 3).map(c => ({
           id: `msg-${c.id}`,
           propertyId: c.propertyId,
           content: c.lastMessageText || 'No message content yet',
@@ -6788,8 +6865,27 @@ Hello Agent, a student has booked your accommodation under our standard 5% commi
         if (res.ok && contentType.includes('application/json')) {
           const json = await res.json();
           if (json.user) {
-            safeStorage.setJSON('hostel_ease_user', json.user);
-            window.dispatchEvent(new CustomEvent('hostel_ease_user_updated', { detail: json.user }));
+            const normalizedUser = {
+              ...json.user,
+              avatarUrl: data.avatarUrl !== undefined ? data.avatarUrl : (json.user.avatarUrl || json.user.avatar_url || ''),
+              localProfilePendingSync: false
+            };
+            json.user = normalizedUser;
+            safeStorage.setJSON('hostel_ease_user', normalizedUser, true);
+            try {
+              const regList = safeStorage.getJSON<any[]>('hostel_ease_registered_users', []);
+              const idx = regList.findIndex((u: any) =>
+                (normalizedUser.email && u.email?.toLowerCase() === normalizedUser.email.toLowerCase()) ||
+                (normalizedUser.id && u.id === normalizedUser.id)
+              );
+              if (idx >= 0) {
+                regList[idx] = { ...regList[idx], ...normalizedUser, localProfilePendingSync: false, studentDetails: { ...regList[idx].studentDetails, matricNo: normalizedUser.matricNo, matricNumber: normalizedUser.matricNo, department: normalizedUser.department, level: normalizedUser.level, avatarUrl: normalizedUser.avatarUrl } };
+              } else if (normalizedUser.email) {
+                regList.unshift(normalizedUser);
+              }
+              safeStorage.setJSON('hostel_ease_registered_users', regList);
+            } catch {}
+            window.dispatchEvent(new CustomEvent('hostel_ease_user_updated', { detail: normalizedUser }));
             return json;
           }
         }
@@ -6797,19 +6893,24 @@ Hello Agent, a student has booked your accommodation under our standard 5% commi
         console.warn('Backend update profile unreachable, updating local storage.');
       }
       const stored = safeStorage.getJSON<any | null>('hostel_ease_user', null);
-      const userObj = stored ? { ...stored, ...data } : { ...DEFAULT_STUDENT_DASHBOARD.user, ...data };
-      safeStorage.setJSON('hostel_ease_user', userObj);
+      const userObj = stored
+        ? { ...stored, ...data, localProfilePendingSync: true }
+        : { ...DEFAULT_STUDENT_DASHBOARD.user, ...data, localProfilePendingSync: true };
+      safeStorage.setJSON('hostel_ease_user', userObj, true);
 
-      // Update registered users registry for login persistence
+      // Update or upsert registered users registry for login persistence
       try {
         const regList = safeStorage.getJSON<any[]>('hostel_ease_registered_users', []);
-        if (regList && regList.length > 0) {
-          const idx = regList.findIndex((u: any) => u.email?.toLowerCase() === userObj.email?.toLowerCase() || u.id === userObj.id);
-          if (idx >= 0) {
-            regList[idx] = { ...regList[idx], ...userObj, studentDetails: { ...regList[idx].studentDetails, matricNo: data.matricNo, matricNumber: data.matricNo, department: data.department, level: data.level, avatarUrl: data.avatarUrl } };
-            safeStorage.setJSON('hostel_ease_registered_users', regList);
-          }
+        const idx = regList.findIndex((u: any) =>
+          (userObj.email && u.email?.toLowerCase() === userObj.email.toLowerCase()) ||
+          (userObj.id && u.id === userObj.id)
+        );
+        if (idx >= 0) {
+          regList[idx] = { ...regList[idx], ...userObj, studentDetails: { ...regList[idx].studentDetails, matricNo: data.matricNo ?? regList[idx].studentDetails?.matricNo, matricNumber: data.matricNo ?? regList[idx].studentDetails?.matricNumber, department: data.department ?? regList[idx].studentDetails?.department, level: data.level ?? regList[idx].studentDetails?.level, avatarUrl: data.avatarUrl !== undefined ? data.avatarUrl : regList[idx].studentDetails?.avatarUrl } };
+        } else if (userObj.email) {
+          regList.unshift(userObj);
         }
+        safeStorage.setJSON('hostel_ease_registered_users', regList);
       } catch {}
 
       window.dispatchEvent(new CustomEvent('hostel_ease_user_updated', { detail: userObj }));

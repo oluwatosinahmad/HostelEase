@@ -167,6 +167,44 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [savingProfile, setSavingProfile] = useState<boolean>(false);
   const studentAvatarFileRef = useRef<HTMLInputElement>(null);
 
+  const compressAvatarDataUrl = (sourceUrl: string): Promise<string> => {
+    return new Promise((resolve) => {
+      if (typeof document === 'undefined' || typeof Image === 'undefined') {
+        resolve(sourceUrl);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          const maxDim = 256;
+          let width = img.width;
+          let height = img.height;
+          if (width > height) {
+            if (width > maxDim) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            }
+          } else if (height > maxDim) {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, width, height);
+            resolve(canvas.toDataURL('image/jpeg', 0.85));
+            return;
+          }
+        } catch {}
+        resolve(sourceUrl);
+      };
+      img.onerror = () => resolve(sourceUrl);
+      img.src = sourceUrl;
+    });
+  };
+
   const handleStudentAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -189,8 +227,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         throw new Error('Could not upload photo');
       }
 
-      // 2. Cache-busting URL to ensure updates propagate immediately
-      const finalUrl = rawUrl.includes('?') ? `${rawUrl}&v=${Date.now()}` : `${rawUrl}?v=${Date.now()}`;
+      // 2. Preserve data:/blob: URIs without appending ?v=... (compress data URIs so storage never strips them)
+      let finalUrl: string;
+      if (rawUrl.startsWith('data:image/')) {
+        finalUrl = await compressAvatarDataUrl(rawUrl);
+      } else if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) {
+        finalUrl = rawUrl;
+      } else {
+        finalUrl = rawUrl.includes('?') ? `${rawUrl}&v=${Date.now()}` : `${rawUrl}?v=${Date.now()}`;
+      }
       setProfileAvatarUrl(finalUrl);
 
       // 3. Synchronize user profile in backend API
@@ -199,19 +244,32 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         avatarUrl: finalUrl
       }).catch(() => null);
 
-      // 4. Update local user state safely
-      const stored = safeStorage.getJSON<any | null>('hostel_ease_user', null);
+      // 4. Immediately synchronize dashboardData & local user state so banner + top-right menu stay in lockstep
+      setDashboardData(prev => prev ? {
+        ...prev,
+        user: {
+          ...prev.user,
+          avatarUrl: finalUrl
+        }
+      } : prev);
+
+      const stored = safeStorage.getJSON<any | null>('hostel_ease_user', null) || user;
       if (stored) {
         const updatedUser = { ...stored, avatarUrl: finalUrl };
-        safeStorage.setJSON('hostel_ease_user', updatedUser);
+        safeStorage.setJSON('hostel_ease_user', updatedUser, true);
 
         try {
           const registered = safeStorage.getJSON<any[]>('hostel_ease_registered_users', []);
-          const idx = registered.findIndex((u: any) => u.email?.toLowerCase() === updatedUser.email?.toLowerCase());
+          const idx = registered.findIndex((u: any) =>
+            (updatedUser.email && u.email?.toLowerCase() === updatedUser.email.toLowerCase()) ||
+            (updatedUser.id && u.id === updatedUser.id)
+          );
           if (idx >= 0) {
             registered[idx] = { ...registered[idx], avatarUrl: finalUrl };
-            safeStorage.setJSON('hostel_ease_registered_users', registered);
+          } else if (updatedUser.email) {
+            registered.unshift(updatedUser);
           }
+          safeStorage.setJSON('hostel_ease_registered_users', registered);
         } catch {}
 
         window.dispatchEvent(new CustomEvent('hostel_ease_user_updated', { detail: updatedUser }));
@@ -234,6 +292,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setProfileMatricNo((user as any)?.matricNo || (user as any)?.matricNumber || (user as any)?.studentDetails?.matricNo || (user as any)?.studentDetails?.matricNumber || '');
       setProfileGender((user as any)?.gender || 'ANY');
       setProfileAvatarUrl(user.avatarUrl || '');
+      setDashboardData(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          user: {
+            ...prev.user,
+            id: user.id || prev.user?.id || '',
+            fullName: user.fullName || prev.user?.fullName || '',
+            email: user.email || prev.user?.email || '',
+            phone: user.phone ?? prev.user?.phone ?? '',
+            department: (user as any)?.department || (user as any)?.studentDetails?.department || prev.user?.department || '',
+            level: (user as any)?.level || (user as any)?.studentDetails?.level || prev.user?.level || '',
+            matricNo: (user as any)?.matricNo || (user as any)?.matricNumber || (user as any)?.studentDetails?.matricNo || prev.user?.matricNo || '',
+            gender: (user as any)?.gender || prev.user?.gender || 'ANY',
+            avatarUrl: user.avatarUrl !== undefined ? (user.avatarUrl || '') : (prev.user?.avatarUrl || '')
+          }
+        };
+      });
     }
   }, [user]);
 
@@ -280,7 +356,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         api.bookings.getAll().catch(() => ({ bookings: [] })),
         api.inspections.getAll().catch(() => ({ inspections: [] }))
       ]);
-      const safeData = (data && data.summary && data.user) ? data : DEFAULT_STUDENT_DASHBOARD;
+      const rawSafeData = (data && data.summary && data.user) ? data : DEFAULT_STUDENT_DASHBOARD;
+      const mergedUser = {
+        ...rawSafeData.user,
+        id: rawSafeData.user?.id || user?.id || '',
+        fullName: rawSafeData.user?.fullName || user?.fullName || '',
+        email: rawSafeData.user?.email || user?.email || '',
+        phone: rawSafeData.user?.phone || user?.phone || '',
+        department: rawSafeData.user?.department || (rawSafeData.user as any)?.studentDetails?.department || (user as any)?.department || (user as any)?.studentDetails?.department || '',
+        level: rawSafeData.user?.level || (rawSafeData.user as any)?.studentDetails?.level || (user as any)?.level || (user as any)?.studentDetails?.level || '',
+        matricNo: rawSafeData.user?.matricNo || (rawSafeData.user as any)?.matricNumber || (rawSafeData.user as any)?.studentDetails?.matricNo || (user as any)?.matricNo || (user as any)?.matricNumber || (user as any)?.studentDetails?.matricNo || '',
+        gender: rawSafeData.user?.gender || (user as any)?.gender || 'ANY',
+        avatarUrl: rawSafeData.user?.avatarUrl || (rawSafeData.user as any)?.avatar_url || user?.avatarUrl || ''
+      };
+      const safeData: StudentDashboardData = {
+        ...rawSafeData,
+        user: mergedUser
+      };
       setDashboardData(safeData);
       setAllStudentBookings(bkRes.bookings || []);
       setAllStudentInspections(inspRes.inspections || []);
@@ -293,7 +385,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         setProfileLevel(safeData.user.level || (safeData.user as any).studentDetails?.level || '');
         setProfileMatricNo(safeData.user.matricNo || (safeData.user as any).matricNumber || (safeData.user as any).studentDetails?.matricNo || (safeData.user as any).studentDetails?.matricNumber || '');
         setProfileGender(safeData.user.gender || 'ANY');
-        setProfileAvatarUrl(safeData.user.avatarUrl || user?.avatarUrl || '');
+        setProfileAvatarUrl(safeData.user.avatarUrl || '');
       } else if (user) {
         setProfileFullName(user.fullName || '');
         setProfilePhone(user.phone || '');
@@ -325,7 +417,21 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setError(null);
     } catch (err: any) {
       console.warn('Student dashboard fetch error, using resilient local hub data:', err);
-      setDashboardData(DEFAULT_STUDENT_DASHBOARD);
+      setDashboardData({
+        ...DEFAULT_STUDENT_DASHBOARD,
+        user: user ? {
+          ...DEFAULT_STUDENT_DASHBOARD.user,
+          id: user.id || '',
+          fullName: user.fullName || '',
+          email: user.email || '',
+          phone: user.phone || '',
+          department: (user as any)?.department || (user as any)?.studentDetails?.department || '',
+          level: (user as any)?.level || (user as any)?.studentDetails?.level || '',
+          matricNo: (user as any)?.matricNo || (user as any)?.matricNumber || (user as any)?.studentDetails?.matricNo || '',
+          gender: (user as any)?.gender || 'ANY',
+          avatarUrl: user.avatarUrl || ''
+        } : DEFAULT_STUDENT_DASHBOARD.user
+      });
       setError(null);
     } finally {
       setLoading(false);
@@ -421,6 +527,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     e.preventDefault();
     setSavingProfile(true);
     try {
+      const cleanAvatar = profileAvatarUrl.trim();
       await api.student.updateProfile({
         fullName: profileFullName,
         phone: profilePhone,
@@ -428,8 +535,21 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         level: profileLevel,
         matricNo: profileMatricNo,
         gender: profileGender,
-        avatarUrl: profileAvatarUrl
+        avatarUrl: cleanAvatar
       });
+      setDashboardData(prev => prev ? {
+        ...prev,
+        user: {
+          ...prev.user,
+          fullName: profileFullName,
+          phone: profilePhone,
+          department: profileDepartment,
+          level: profileLevel,
+          matricNo: profileMatricNo,
+          gender: profileGender,
+          avatarUrl: cleanAvatar
+        }
+      } : prev);
       onShowToast('Personal profile details updated!', 'success');
       loadDashboard();
     } catch (err: any) {
@@ -576,7 +696,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   }));
   const preferences = safeData.preferences || DEFAULT_STUDENT_DASHBOARD.preferences;
 
-  const studentFirstName = dashboardData?.user?.fullName?.split(' ')[0] || user?.fullName?.split(' ')[0] || 'Student';
+  const studentDisplayName = user?.fullName || dashboardData?.user?.fullName || 'Student';
+  const studentAvatarUrl =
+    (typeof user?.avatarUrl === 'string' && user.avatarUrl.trim() ? user.avatarUrl.trim() : '') ||
+    (typeof dashboardData?.user?.avatarUrl === 'string' && dashboardData.user.avatarUrl.trim() ? dashboardData.user.avatarUrl.trim() : '') ||
+    (typeof (dashboardData?.user as any)?.avatar_url === 'string' && (dashboardData?.user as any).avatar_url.trim() ? (dashboardData?.user as any).avatar_url.trim() : '');
+  const studentFirstName = studentDisplayName.split(' ')[0] || 'Student';
   const isReturningStudent = (summary?.savedCount || 0) > 0 || (summary?.activeBookingsCount || 0) > 0 || Boolean(preferences?.onboardingCompleted);
   const greetingSubtitle = isReturningStudent
     ? `Welcome back, ${studentFirstName} 👋 Ready to continue your accommodation search?`
@@ -631,8 +756,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         <div className="space-y-3 max-w-2xl z-10">
           <div className="flex items-center gap-3">
             <UserAvatar 
-              fullName={dashboardData?.user?.fullName || user?.fullName} 
-              avatarUrl={dashboardData?.user?.avatarUrl} 
+              fullName={studentDisplayName} 
+              avatarUrl={studentAvatarUrl} 
               size="xl" 
               className="border-2 border-emerald-400 shadow-md ring-4 ring-emerald-500/20 shrink-0" 
             />
@@ -1066,8 +1191,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-3">
             <div className="flex items-center gap-3">
               <UserAvatar 
-                fullName={dashboardData?.user?.fullName || user?.fullName} 
-                avatarUrl={dashboardData?.user?.avatarUrl} 
+                fullName={studentDisplayName} 
+                avatarUrl={studentAvatarUrl} 
                 size="lg" 
                 className="shrink-0 shadow-xs" 
               />
@@ -2658,7 +2783,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
               <div>
                 <input
-                  type="url"
+                  type="text"
                   value={profileAvatarUrl}
                   onChange={(e) => setProfileAvatarUrl(e.target.value)}
                   placeholder="Or paste custom image URL (e.g. https://...)"

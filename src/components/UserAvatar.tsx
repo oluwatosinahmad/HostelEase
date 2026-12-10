@@ -1,4 +1,5 @@
 import React from 'react';
+import { getMediaUrl } from '../services/api';
 
 interface UserAvatarProps {
   fullName?: string;
@@ -14,6 +15,8 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   className = ''
 }) => {
   const safeName = (typeof fullName === 'string' && fullName.trim()) ? fullName.trim() : 'Student';
+  const rawAvatarUrl = typeof avatarUrl === 'string' ? avatarUrl.trim() : '';
+  const resolvedAvatarUrl = rawAvatarUrl ? getMediaUrl(rawAvatarUrl) : '';
 
   const getInitials = (name: string): string => {
     if (!name || typeof name !== 'string') return 'HE';
@@ -48,23 +51,23 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   // Reset error if avatarUrl changes
   React.useEffect(() => {
     setHasError(false);
-  }, [avatarUrl]);
+  }, [resolvedAvatarUrl]);
 
   const isValidImage = Boolean(
-    avatarUrl && 
+    resolvedAvatarUrl && 
     !hasError && 
-    (avatarUrl.startsWith('http://') || 
-     avatarUrl.startsWith('https://') || 
-     avatarUrl.startsWith('data:') || 
-     avatarUrl.startsWith('blob:') || 
-     avatarUrl.startsWith('/'))
+    (resolvedAvatarUrl.startsWith('http://') || 
+     resolvedAvatarUrl.startsWith('https://') || 
+     resolvedAvatarUrl.startsWith('data:') || 
+     resolvedAvatarUrl.startsWith('blob:') || 
+     resolvedAvatarUrl.startsWith('/'))
   );
 
-  if (isValidImage && avatarUrl) {
+  if (isValidImage && resolvedAvatarUrl) {
     return (
       <img
-        src={avatarUrl}
-        alt={fullName}
+        src={resolvedAvatarUrl}
+        alt={safeName}
         className={`rounded-full object-cover border border-slate-200/80 shadow-xs ${sizeClasses[size]} ${className}`}
         onError={() => setHasError(true)}
       />
@@ -74,7 +77,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   return (
     <div
       className={`rounded-full bg-gradient-to-br ${gradient} text-white font-black flex items-center justify-center shadow-xs border border-white/20 select-none ${sizeClasses[size]} ${className}`}
-      title={fullName}
+      title={safeName}
     >
       {initials}
     </div>

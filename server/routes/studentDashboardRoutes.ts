@@ -880,7 +880,7 @@ router.put('/profile', authenticate, (req: AuthenticatedRequest, res: Response) 
             level = COALESCE(?, level),
             matric_no = COALESCE(?, matric_no),
             gender = COALESCE(?, gender),
-            avatar_url = COALESCE(?, avatar_url),
+            avatar_url = CASE WHEN ? = 1 THEN ? ELSE avatar_url END,
             updated_at = datetime('now')
         WHERE id = ?
       `).run(
@@ -890,7 +890,8 @@ router.put('/profile', authenticate, (req: AuthenticatedRequest, res: Response) 
         level ? level.trim() : null,
         matricNo ? matricNo.trim() : null,
         gender || 'ANY',
-        avatarUrl || null,
+        avatarUrl !== undefined ? 1 : 0,
+        avatarUrl !== undefined ? (typeof avatarUrl === 'string' ? avatarUrl.trim() : '') : null,
         req.user!.id
       );
 
