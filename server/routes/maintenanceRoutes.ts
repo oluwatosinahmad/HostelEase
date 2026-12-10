@@ -13,12 +13,17 @@ function generateTicketCode(): string {
   return `HE-MNT-${dateStr}-${randNum}`;
 }
 
+function isProviderRole(role?: string): boolean {
+  const r = String(role || '').toUpperCase();
+  return r === 'PROVIDER' || r === 'AGENT' || r === 'LANDLORD';
+}
+
 // 1. Get properties available for maintenance issue submission
 router.get('/properties', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const user = req.user!;
     
-    if (user.role === 'PROVIDER') {
+    if (isProviderRole(user.role)) {
       const properties = db.prepare(`
         SELECT id, title, address, total_rooms FROM properties 
         WHERE provider_id = ? AND availability_status != 'DELISTED'
@@ -121,6 +126,10 @@ router.post('/tickets', authenticate, (req: AuthenticatedRequest, res: Response)
 
     if (!property) {
       return res.status(404).json({ error: 'Selected property does not exist' });
+    }
+
+    if (isProviderRole(user.role) && property.provider_id !== user.id) {
+      return res.status(403).json({ error: 'You are only authorized to log maintenance tickets for properties you own' });
     }
 
     const ticketId = `mnt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -243,9 +252,9 @@ router.get('/tickets', authenticate, (req: AuthenticatedRequest, res: Response) 
     if (user.role === 'STUDENT') {
       sql += ' AND mt.student_id = ?';
       params.push(user.id);
-    } else if (user.role === 'PROVIDER') {
-      sql += ' AND mt.provider_id = ?';
-      params.push(user.id);
+    } else if (isProviderRole(user.role)) {
+      sql += ' AND (mt.provider_id = ? OR p.provider_id = ?)';
+      params.push(user.id, user.id);
     } // ADMIN sees all
 
     if (status && status !== 'ALL') {
@@ -306,7 +315,7 @@ router.get('/tickets/:id', authenticate, (req: AuthenticatedRequest, res: Respon
     if (user.role === 'STUDENT' && ticket.student_id !== user.id) {
       return res.status(403).json({ error: 'You are not authorized to view this ticket' });
     }
-    if (user.role === 'PROVIDER' && ticket.provider_id !== user.id) {
+    if (isProviderRole(user.role) && ticket.provider_id !== user.id) {
       return res.status(403).json({ error: 'You are not authorized to view tickets for properties you do not manage' });
     }
 
@@ -345,7 +354,7 @@ router.post('/tickets/:id/updates', authenticate, (req: AuthenticatedRequest, re
     if (user.role === 'STUDENT' && ticket.student_id !== user.id) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
-    if (user.role === 'PROVIDER' && ticket.provider_id !== user.id) {
+    if (isProviderRole(user.role) && ticket.provider_id !== user.id) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
 
@@ -435,7 +444,7 @@ router.patch('/tickets/:id/status', authenticate, (req: AuthenticatedRequest, re
     if (user.role === 'STUDENT' && ticket.student_id !== user.id) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
-    if (user.role === 'PROVIDER' && ticket.provider_id !== user.id) {
+    if (isProviderRole(user.role) && ticket.provider_id !== user.id) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
 

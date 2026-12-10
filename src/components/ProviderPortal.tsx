@@ -202,15 +202,15 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
 
   const DEFAULT_PROVIDER_PERFORMANCE = {
     funnel: {
-      views: 142,
-      saves: 28,
-      inspections: 12,
-      bookingRequests: 6,
-      confirmedBookings: 4
+      views: 0,
+      saves: 0,
+      inspections: 0,
+      bookingRequests: 0,
+      confirmedBookings: 0
     },
     reviews: {
-      averageRating: '4.9',
-      count: 18,
+      averageRating: '0.0',
+      count: 0,
       items: []
     }
   };
@@ -268,7 +268,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
     setLoadingAgentTickets(true);
     try {
       const res = await api.maintenance.getTickets();
-      const list = res?.tickets || [];
+      const list = Array.isArray(res?.tickets) ? res.tickets : [];
       setAgentMaintenanceTickets(list);
       if (targetMaintenanceTicketId) {
         const found = list.find((t: any) => t.id === targetMaintenanceTicketId || t.ticket_code === targetMaintenanceTicketId);
@@ -278,6 +278,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
       }
     } catch (err: any) {
       console.error('Error fetching maintenance tickets for agent:', err);
+      setAgentMaintenanceTickets([]);
     } finally {
       setLoadingAgentTickets(false);
     }
@@ -981,12 +982,43 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
     }
   };
 
-  useEffect(() => {
+  const resetProviderInMemoryState = () => {
     loadedTabs.current.clear();
+    setDashboardData(DEFAULT_PROVIDER_DASHBOARD);
+    setProperties([]);
+    setInspections([]);
+    setAgentMaintenanceTickets([]);
+    setSelectedAgentTicket(null);
+    setAgentTicketUpdates([]);
+    setProviderVideos([]);
+    setVideoStats({ total: 0, pending: 0, verified: 0, rejected: 0 });
+    setConversations([]);
+    setActiveConversationId(null);
+    setActiveDetail(null);
+    setPerformanceData(DEFAULT_PROVIDER_PERFORMANCE);
+    setDocuments([]);
+    setCalendarEvents([]);
+    setTeamMembers([]);
+    setAuditLogs([]);
+    setSelectedRoomPropertyId('');
+  };
+
+  useEffect(() => {
+    resetProviderInMemoryState();
+    if (!user?.id && !user?.email) return;
     fetchAllProviderData(selectedPropertyId);
     fetchProviderVideos();
     fetchAgentMaintenanceTickets();
   }, [selectedPropertyId, user?.id, user?.email]);
+
+  useEffect(() => {
+    const handleLogout = () => {
+      resetProviderInMemoryState();
+      setSelectedPropertyId('all');
+    };
+    window.addEventListener('hostel_ease_user_logged_out', handleLogout);
+    return () => window.removeEventListener('hostel_ease_user_logged_out', handleLogout);
+  }, []);
 
   // Progressive On-Demand Lazy Tab Loading: Only fetch data for active tab when opened
   useEffect(() => {

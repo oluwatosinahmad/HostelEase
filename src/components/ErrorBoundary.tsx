@@ -6,23 +6,32 @@ interface Props {
   title?: string;
   message?: string;
   isolated?: boolean;
-  onRetry?: () => void;
+  resetKey?: string | number;
+  onRetry?: () => void | Promise<void>;
   onReturnHome?: () => void;
 }
 
 interface State {
   hasError: boolean;
   error: Error | null;
+  isRetrying: boolean;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
   public state: State = {
     hasError: false,
     error: null,
+    isRetrying: false,
   };
 
-  public static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, error };
+  public static getDerivedStateFromError(error: Error): Partial<State> {
+    return { hasError: true, error, isRetrying: false };
+  }
+
+  public componentDidUpdate(prevProps: Props) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, error: null, isRetrying: false });
+    }
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
@@ -30,13 +39,22 @@ export class ErrorBoundary extends Component<Props, State> {
     console.error('[HostelEase Application Error]:', error, errorInfo);
   }
 
-  private handleRetry = () => {
+  private handleRetry = async () => {
+    if (this.state.isRetrying) return;
+
     if (this.props.onRetry) {
-      this.setState({ hasError: false, error: null });
-      this.props.onRetry();
+      this.setState({ isRetrying: true });
+      try {
+        await this.props.onRetry();
+      } catch (err) {
+        console.error('[HostelEase Retry Error]:', err);
+      } finally {
+        this.setState({ hasError: false, error: null, isRetrying: false });
+      }
       return;
     }
-    this.setState({ hasError: false, error: null });
+
+    this.setState({ hasError: false, error: null, isRetrying: false });
     if (typeof window !== 'undefined') {
       window.location.reload();
     }
@@ -46,7 +64,7 @@ export class ErrorBoundary extends Component<Props, State> {
     try {
       localStorage.setItem('hostel_ease_current_view', 'home');
     } catch {}
-    this.setState({ hasError: false, error: null });
+    this.setState({ hasError: false, error: null, isRetrying: false });
 
     if (this.props.onReturnHome) {
       this.props.onReturnHome();
@@ -87,11 +105,12 @@ export class ErrorBoundary extends Component<Props, State> {
           <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
             <button
               type="button"
+              disabled={this.state.isRetrying}
               onClick={this.handleRetry}
-              className="flex-1 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs active:scale-95"
+              className="flex-1 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs active:scale-95"
             >
-              <RefreshCw className="w-4 h-4" />
-              <span>Try Again</span>
+              <RefreshCw className={`w-4 h-4 ${this.state.isRetrying ? 'animate-spin' : ''}`} />
+              <span>{this.state.isRetrying ? 'Retrying...' : 'Try Again'}</span>
             </button>
             <button
               type="button"

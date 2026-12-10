@@ -1,9 +1,12 @@
 /**
- * Client-Side Resilient API Interceptor for Cloudflare Pages / Offline Deployments
- * 
- * Ensures all features (Notifications, UtilityRadar, SafeWalk, SplitRent, Maintenance)
- * operate 100% seamlessly in pure client-side / static hosting environments where
- * a dedicated Node/SQLite server is not directly co-hosted.
+ * Client-Side Resilient API Interceptor for Static / Edge Deployments
+ *
+ * Enforces strict per-account data isolation and ownership rules whenever
+ * a co-located Node/SQLite server is unavailable or an endpoint falls back
+ * to non-JSON static hosting responses.
+ *
+ * Zero hardcoded seed tickets, fake notifications, or fake split-rent records
+ * are ever injected into new Student or Agent accounts.
  */
 
 import { safeStorage } from '../utils/safeStorage';
@@ -21,88 +24,144 @@ export interface MockNotification {
   priority?: 'low' | 'normal' | 'high' | 'urgent';
 }
 
-const NOTIFICATIONS_STORAGE_KEY = 'hostel_ease_client_notifications';
+const NOTIFICATIONS_STORAGE_PREFIX = 'hostel_ease_client_notifications_v2_';
 const UTILITY_STORAGE_KEY = 'hostel_ease_client_utility_reports';
-const MAINTENANCE_STORAGE_KEY = 'hostel_ease_client_maintenance_tickets';
-const SAFEWALK_STORAGE_KEY = 'hostel_ease_client_safewalk';
-const SPLITRENT_STORAGE_KEY = 'hostel_ease_client_splitrent';
+const MAINTENANCE_STORAGE_KEY = 'hostel_ease_maintenance_records_v2';
+const SAFEWALK_STORAGE_PREFIX = 'hostel_ease_client_safewalk_v2_';
+const SPLITRENT_STORAGE_PREFIX = 'hostel_ease_client_splitrent_v2_';
 
-// Initial realistic seed notifications for LAUTECH students
-const INITIAL_NOTIFICATIONS: MockNotification[] = [
-  {
-    id: 'notif-seed-1',
-    userId: 'current',
-    title: 'Physical Inspection Confirmed',
-    message: 'Verified Agent confirmed your physical inspection at Under G Royal Suites for tomorrow at 2:00 PM.',
-    type: 'INSPECTION',
-    isRead: false,
-    readAt: null,
-    linkUrl: '/inspections',
-    createdAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
-    priority: 'high'
-  },
-  {
-    id: 'notif-seed-2',
-    userId: 'current',
-    title: 'UtilityRadar™ Power Restored',
-    message: 'Transformer restored at Under G / Bovas axis. Steady electricity voltage confirmed by students.',
-    type: 'SYSTEM',
-    isRead: false,
-    readAt: null,
-    linkUrl: '/utilities',
-    createdAt: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
-    priority: 'normal'
-  },
-  {
-    id: 'notif-seed-3',
-    userId: 'current',
-    title: 'SafeWalk™ Escort Route Active',
-    message: 'LAUTECH Campus Marshals night patrol is active along Adenike and Under G main roads.',
-    type: 'SECURITY',
-    isRead: false,
-    readAt: null,
-    linkUrl: '/safewalk',
-    createdAt: new Date(Date.now() - 90 * 60 * 1000).toISOString(),
-    priority: 'normal'
-  },
-  {
-    id: 'notif-seed-4',
-    userId: 'current',
-    title: 'Rent Split Agreement Update',
-    message: 'Your roommate has accepted their 50% rent contribution share for Crown Lodge.',
-    type: 'PAYMENT',
-    isRead: true,
-    readAt: new Date(Date.now() - 180 * 60 * 1000).toISOString(),
-    linkUrl: '/split-rent',
-    createdAt: new Date(Date.now() - 240 * 60 * 1000).toISOString(),
-    priority: 'normal'
-  }
+// Legacy unscoped keys that previously leaked seed records across accounts
+const LEGACY_UNSCOPED_KEYS = [
+  'hostel_ease_client_notifications',
+  'hostel_ease_client_maintenance_tickets',
+  'hostel_ease_client_safewalk',
+  'hostel_ease_client_splitrent'
 ];
 
-function getStoredNotifications(): MockNotification[] {
-  try {
-    const raw = safeStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
-    if (!raw) {
-      safeStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(INITIAL_NOTIFICATIONS));
-      return INITIAL_NOTIFICATIONS;
-    }
-    return JSON.parse(raw);
-  } catch {
-    return INITIAL_NOTIFICATIONS;
+function purgeLegacyUnscopedMockKeys() {
+  for (const key of LEGACY_UNSCOPED_KEYS) {
+    try {
+      safeStorage.removeItem(key);
+    } catch {}
   }
 }
 
-function saveStoredNotifications(list: MockNotification[]) {
+function getAuthenticatedClientUser(init?: RequestInit): { id: string; email: string; role: string; fullName: string } | null {
+  const stored = safeStorage.getJSON<any | null>('hostel_ease_user', null);
+  const headersObj = new Headers(init?.headers || {});
+  const headerId = headersObj.get('x-user-id') || headersObj.get('X-User-Id') || '';
+  const headerEmail = headersObj.get('x-user-email') || headersObj.get('X-User-Email') || '';
+  const headerRole = headersObj.get('x-user-role') || headersObj.get('X-User-Role') || '';
+
+  const id = stored?.id || headerId;
+  const email = (stored?.email || headerEmail || '').toLowerCase().trim();
+  const role = String(stored?.role || headerRole || '').toUpperCase().trim();
+  const fullName = stored?.fullName || stored?.name || 'User';
+
+  if (!id && !email) return null;
+  return { id: id || email, email, role: role || 'STUDENT', fullName };
+}
+
+function isProviderRole(role: string): boolean {
+  const r = (role || '').toUpperCase();
+  return r === 'PROVIDER' || r === 'AGENT' || r === 'LANDLORD';
+}
+
+function isAdminRole(role: string): boolean {
+  const r = (role || '').toUpperCase();
+  return r === 'ADMIN' || r === 'SUPER_ADMIN' || r === 'OWNER';
+}
+
+function getOwnedPropertyIdsForProvider(user: { id: string; email: string }): Set<string> {
+  const owned = new Set<string>();
   try {
-    safeStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(list));
+    const raw = typeof window !== 'undefined' && window.localStorage
+      ? localStorage.getItem('hostel_ease_properties')
+      : null;
+    if (!raw) return owned;
+    const props = JSON.parse(raw);
+    if (!Array.isArray(props)) return owned;
+    const cleanEmail = (user.email || '').toLowerCase().trim();
+    for (const p of props) {
+      const pId = p?.providerId || p?.provider_id || p?.provider?.id || '';
+      const pEmail = String(p?.providerEmail || p?.provider?.email || '').toLowerCase().trim();
+      if ((user.id && pId && pId === user.id) || (cleanEmail && pEmail && pEmail === cleanEmail)) {
+        if (p?.id) owned.add(p.id);
+      }
+    }
+  } catch {}
+  return owned;
+}
+
+function canUserAccessTicket(ticket: any, user: { id: string; email: string; role: string }): boolean {
+  if (isAdminRole(user.role)) return true;
+  const cleanEmail = (user.email || '').toLowerCase().trim();
+
+  if (user.role === 'STUDENT') {
+    const tStudentId = ticket.student_id || ticket.studentId || '';
+    const tStudentEmail = String(ticket.student_email || ticket.studentEmail || '').toLowerCase().trim();
+    return Boolean((user.id && tStudentId && tStudentId === user.id) || (cleanEmail && tStudentEmail && tStudentEmail === cleanEmail));
+  }
+
+  if (isProviderRole(user.role)) {
+    const tProviderId = ticket.provider_id || ticket.providerId || '';
+    const tProviderEmail = String(ticket.provider_email || ticket.providerEmail || '').toLowerCase().trim();
+    if (user.id && tProviderId && tProviderId === user.id) return true;
+    if (cleanEmail && tProviderEmail && tProviderEmail === cleanEmail) return true;
+    const ownedPropIds = getOwnedPropertyIdsForProvider(user);
+    const tPropId = ticket.property_id || ticket.propertyId || '';
+    if (tPropId && ownedPropIds.has(tPropId)) return true;
+    return false;
+  }
+
+  return false;
+}
+
+function getAllStoredMaintenanceTickets(): any[] {
+  try {
+    const raw = safeStorage.getItem(MAINTENANCE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAllStoredMaintenanceTickets(tickets: any[]) {
+  try {
+    safeStorage.setItem(MAINTENANCE_STORAGE_KEY, JSON.stringify(tickets));
   } catch {}
 }
 
-export function triggerClientNotification(notif: { title: string; message: string; type?: string; linkUrl?: string; priority?: 'low' | 'normal' | 'high' | 'urgent' }) {
-  const current = getStoredNotifications();
+function getStoredNotificationsForUser(userId: string): MockNotification[] {
+  if (!userId) return [];
+  try {
+    const raw = safeStorage.getItem(`${NOTIFICATIONS_STORAGE_PREFIX}${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((n: any) => n.userId === userId) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredNotificationsForUser(userId: string, list: MockNotification[]) {
+  if (!userId) return;
+  try {
+    safeStorage.setItem(`${NOTIFICATIONS_STORAGE_PREFIX}${userId}`, JSON.stringify(list));
+  } catch {}
+}
+
+export function triggerClientNotification(notif: { userId?: string; title: string; message: string; type?: string; linkUrl?: string; priority?: 'low' | 'normal' | 'high' | 'urgent' }) {
+  const activeUser = safeStorage.getJSON<any | null>('hostel_ease_user', null);
+  const targetUserId = notif.userId || activeUser?.id;
+  if (!targetUserId) return;
+
+  const current = getStoredNotificationsForUser(targetUserId);
   const newNotif: MockNotification = {
     id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-    userId: 'current',
+    userId: targetUserId,
     title: notif.title,
     message: notif.message,
     type: notif.type || 'SYSTEM',
@@ -114,12 +173,11 @@ export function triggerClientNotification(notif: { title: string; message: strin
   };
 
   const updated = [newNotif, ...current];
-  saveStoredNotifications(updated);
+  saveStoredNotificationsForUser(targetUserId, updated);
 
-  const unreadCount = updated.filter(n => !n.isRead).length;
-
-  // Dispatch global toast HUD event with chime
-  if (typeof window !== 'undefined') {
+  // Only trigger UI chime/toast if the notification belongs to the currently active user
+  if (typeof window !== 'undefined' && activeUser?.id === targetUserId) {
+    const unreadCount = updated.filter(n => !n.isRead).length;
     window.dispatchEvent(new CustomEvent('hostel_ease_notification_updated', {
       detail: {
         action: 'CREATED',
@@ -137,7 +195,7 @@ export function triggerClientNotification(notif: { title: string; message: strin
   }
 }
 
-// Default areas for UtilityRadar
+// Public campus-wide UtilityRadar baseline areas (not private account data)
 const DEFAULT_RADAR_AREAS = [
   {
     areaId: 'area-under-g',
@@ -295,6 +353,9 @@ const DEFAULT_RADAR_AREAS = [
 export function setupClientMockApi() {
   if (typeof window === 'undefined') return;
 
+  // Immediately clear any legacy global mock keys that previously leaked fake tickets/notifications
+  purgeLegacyUnscopedMockKeys();
+
   const originalFetch = window.fetch;
 
   window.fetch = async function(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -304,22 +365,23 @@ export function setupClientMockApi() {
     if (urlString.includes('/api/')) {
       try {
         const networkResponse = await originalFetch(input, init);
-        
-        // If the server answered with 2xx/3xx and it's not a SPA HTML fallback (Cloudflare returns HTML on 404s)
-        const contentType = networkResponse.headers.get('content-type') || '';
-        if (networkResponse.ok && !contentType.includes('text/html')) {
+        const contentType = (networkResponse.headers.get('content-type') || '').toLowerCase();
+
+        // Always respect genuine JSON API responses (including 2xx, 400, 401, 403, 404, 409)
+        if (contentType.includes('application/json')) {
           return networkResponse;
         }
 
-        // If server returned 404 or HTML (static hosting without co-located backend), handle seamlessly!
-      } catch (networkErr) {
-        // Network offline or failed -> continue to resilient fallback
+        // If server returned non-JSON (e.g. SPA text/html or worker default text/plain fallback),
+        // handle below with strict user-scoped fallbacks
+      } catch {
+        // Network offline or failed -> continue to strict user-scoped fallback
       }
 
-      // Handle Route Interceptions
       const method = (init?.method || 'GET').toUpperCase();
+      const activeUser = getAuthenticatedClientUser(init);
 
-      // 1. UTILITY RADAR ENDPOINTS
+      // 1. UTILITY RADAR ENDPOINTS (Campus-wide public status)
       if (urlString.includes('/api/utilities/overview')) {
         let storedReports: any[] = [];
         try {
@@ -372,12 +434,15 @@ export function setupClientMockApi() {
           const existing = JSON.parse(safeStorage.getItem(UTILITY_STORAGE_KEY) || '[]');
           safeStorage.setItem(UTILITY_STORAGE_KEY, JSON.stringify([report, ...existing]));
 
-          triggerClientNotification({
-            title: 'UtilityRadar™ Report Published',
-            message: `Your community report for ${body.utilityType.toLowerCase()} status was broadcast to LAUTECH students.`,
-            type: 'SYSTEM',
-            linkUrl: '/utilities'
-          });
+          if (activeUser?.id) {
+            triggerClientNotification({
+              userId: activeUser.id,
+              title: 'UtilityRadar™ Report Published',
+              message: `Your community report for ${(body.utilityType || 'utility').toLowerCase()} status was broadcast to LAUTECH students.`,
+              type: 'SYSTEM',
+              linkUrl: '/utilities'
+            });
+          }
 
           return new Response(JSON.stringify({ success: true, report }), {
             status: 200,
@@ -386,89 +451,252 @@ export function setupClientMockApi() {
         } catch {}
       }
 
-      // 3. MAINTENANCE & ISSUES ENDPOINTS
+      // 2. MAINTENANCE & ISSUES ENDPOINTS (STRICT PER-ACCOUNT & PROPERTY OWNERSHIP ISOLATION)
       if (urlString.includes('/api/maintenance/properties')) {
-        const sampleProperties = [
-          { id: 'prop-under-g-1', title: 'Under G Royal Self-Contain Suites', address: 'Plot 4, Bovas Axis, Under G, Ogbomoso' },
-          { id: 'prop-adenike-1', title: 'Crown Executive Student Lodge', address: 'Adenike Junction, Ogbomoso' },
-          { id: 'prop-oluyole-1', title: 'Golden Heights Luxury Studio', address: 'Olubere Road, Ogbomoso' },
-          { id: 'prop-abaa-1', title: 'Serene Haven Self-Contain Lodge', address: 'Abaa Market Street, Ogbomoso' }
-        ];
-        return new Response(JSON.stringify({ bookedProperties: sampleProperties, allProperties: sampleProperties }), {
+        if (!activeUser) {
+          return new Response(JSON.stringify({ error: 'Unauthorized', properties: [], bookedProperties: [], allProperties: [] }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+
+        let allProps: any[] = [];
+        try {
+          const raw = typeof window !== 'undefined' && window.localStorage ? localStorage.getItem('hostel_ease_properties') : null;
+          if (raw) allProps = JSON.parse(raw);
+        } catch {}
+
+        if (isProviderRole(activeUser.role)) {
+          const ownedIds = getOwnedPropertyIdsForProvider(activeUser);
+          const providerProps = allProps
+            .filter(p => ownedIds.has(p.id))
+            .map(p => ({ id: p.id, title: p.title, address: p.address || '' }));
+          return new Response(JSON.stringify({ properties: providerProps }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+
+        const activeProps = allProps
+          .filter(p => p.availabilityStatus !== 'DELISTED')
+          .map(p => ({
+            id: p.id,
+            title: p.title,
+            address: p.address || '',
+            provider_id: p.providerId || p.provider?.id || '',
+            provider_name: p.provider?.fullName || p.provider?.businessName || 'Verified Agent'
+          }));
+
+        return new Response(JSON.stringify({ bookedProperties: [], allProperties: activeProps }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      const ticketStatusMatch = urlString.match(/\/api\/maintenance\/tickets\/([^/?#]+)\/status/);
+      if (ticketStatusMatch && method === 'PATCH') {
+        if (!activeUser) {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        const ticketId = decodeURIComponent(ticketStatusMatch[1]);
+        const body = JSON.parse(init?.body as string || '{}');
+        const all = getAllStoredMaintenanceTickets();
+        const idx = all.findIndex(t => t.id === ticketId || t.ticket_code === ticketId);
+        if (idx < 0) {
+          return new Response(JSON.stringify({ error: 'Maintenance ticket not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (!canUserAccessTicket(all[idx], activeUser)) {
+          return new Response(JSON.stringify({ error: 'Forbidden: you do not have access to this ticket' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        all[idx] = {
+          ...all[idx],
+          status: body.status || all[idx].status,
+          updated_at: new Date().toISOString()
+        };
+        saveAllStoredMaintenanceTickets(all);
+        return new Response(JSON.stringify({ message: 'Ticket status updated', ticket: all[idx] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      const ticketUpdatesMatch = urlString.match(/\/api\/maintenance\/tickets\/([^/?#]+)\/updates/);
+      if (ticketUpdatesMatch && method === 'POST') {
+        if (!activeUser) {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        const ticketId = decodeURIComponent(ticketUpdatesMatch[1]);
+        const body = JSON.parse(init?.body as string || '{}');
+        const all = getAllStoredMaintenanceTickets();
+        const idx = all.findIndex(t => t.id === ticketId || t.ticket_code === ticketId);
+        if (idx < 0) {
+          return new Response(JSON.stringify({ error: 'Maintenance ticket not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (!canUserAccessTicket(all[idx], activeUser)) {
+          return new Response(JSON.stringify({ error: 'Forbidden: you do not have access to this ticket' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        const update = {
+          id: `mnt-upd-${Date.now()}`,
+          ticket_id: all[idx].id,
+          sender_id: activeUser.id,
+          sender_role: activeUser.role,
+          sender_name: activeUser.fullName,
+          message: body.message || '',
+          status_change: body.statusChange || null,
+          created_at: new Date().toISOString()
+        };
+        const existingUpdates = Array.isArray(all[idx].updates) ? all[idx].updates : [];
+        all[idx] = {
+          ...all[idx],
+          status: body.statusChange || all[idx].status,
+          updates: [...existingUpdates, update],
+          updated_at: new Date().toISOString()
+        };
+        saveAllStoredMaintenanceTickets(all);
+        return new Response(JSON.stringify({ message: 'Update posted', update, ticket: all[idx] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      const ticketDetailMatch = urlString.match(/\/api\/maintenance\/tickets\/([^/?#]+)(?:\?|$)/);
+      if (ticketDetailMatch && method === 'GET') {
+        if (!activeUser) {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        const ticketId = decodeURIComponent(ticketDetailMatch[1]);
+        const found = getAllStoredMaintenanceTickets().find(t => t.id === ticketId || t.ticket_code === ticketId);
+        if (!found) {
+          return new Response(JSON.stringify({ error: 'Maintenance ticket not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (!canUserAccessTicket(found, activeUser)) {
+          return new Response(JSON.stringify({ error: 'You are not authorized to view this ticket' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response(JSON.stringify({ ticket: found, updates: found.updates || [] }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' }
         });
       }
 
       if (urlString.includes('/api/maintenance/tickets') && method === 'GET') {
-        let storedTickets: any[] = [];
-        try {
-          storedTickets = JSON.parse(safeStorage.getItem(MAINTENANCE_STORAGE_KEY) || '[]');
-        } catch {}
-
-        if (storedTickets.length === 0) {
-          storedTickets = [
-            {
-              id: 'ticket-seed-1',
-              ticket_code: 'HE-MNT-20261018-48291',
-              title: 'Plumbing: Kitchen Sink Water Pressure Low',
-              description: 'The tap pressure in room 4B has dropped significantly since yesterday evening.',
-              category: 'PLUMBING',
-              priority: 'MEDIUM',
-              status: 'IN_PROGRESS',
-              property_title: 'Under G Royal Self-Contain Suites',
-              property_address: 'Plot 4, Bovas Axis, Under G',
-              created_at: new Date(Date.now() - 24 * 3600 * 1000).toISOString()
-            }
-          ];
-          safeStorage.setItem(MAINTENANCE_STORAGE_KEY, JSON.stringify(storedTickets));
+        if (!activeUser) {
+          return new Response(JSON.stringify({ tickets: [] }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
         }
-
-        return new Response(JSON.stringify({ tickets: storedTickets }), {
+        const ownedTickets = getAllStoredMaintenanceTickets().filter(t => canUserAccessTicket(t, activeUser));
+        return new Response(JSON.stringify({ tickets: ownedTickets }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' }
         });
       }
 
       if (urlString.includes('/api/maintenance/tickets') && method === 'POST') {
+        if (!activeUser) {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
         try {
           const body = JSON.parse(init?.body as string || '{}');
+          let matchedProp: any = null;
+          try {
+            const raw = typeof window !== 'undefined' && window.localStorage ? localStorage.getItem('hostel_ease_properties') : null;
+            if (raw && body.propertyId) {
+              const props = JSON.parse(raw);
+              matchedProp = Array.isArray(props) ? props.find((p: any) => p.id === body.propertyId) : null;
+            }
+          } catch {}
+
+          const providerId = body.providerId || matchedProp?.providerId || matchedProp?.provider?.id || (isProviderRole(activeUser.role) ? activeUser.id : '');
+          const providerEmail = String(body.providerEmail || matchedProp?.providerEmail || matchedProp?.provider?.email || (isProviderRole(activeUser.role) ? activeUser.email : '')).toLowerCase().trim();
+
+          if (isProviderRole(activeUser.role) && providerId && providerId !== activeUser.id && providerEmail !== activeUser.email) {
+            return new Response(JSON.stringify({ error: 'You can only create maintenance tickets for properties you own' }), {
+              status: 403,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }
+
           const ticket = {
-            id: `ticket-${Date.now()}`,
+            id: `mnt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
             ticket_code: `HE-MNT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(10000 + Math.random() * 90000)}`,
-            title: body.title || 'Maintenance Request',
+            student_id: activeUser.role === 'STUDENT' ? activeUser.id : (body.studentId || activeUser.id),
+            student_email: activeUser.role === 'STUDENT' ? activeUser.email : (body.studentEmail || activeUser.email),
+            student_name: activeUser.fullName,
+            provider_id: providerId,
+            provider_email: providerEmail,
+            property_id: body.propertyId || '',
+            property_title: matchedProp?.title || body.propertyTitle || 'Assigned Property',
+            property_address: matchedProp?.address || body.propertyAddress || '',
+            room_number: body.roomNumber || '',
+            title: body.title || `${body.customCategory || body.category || 'Maintenance'} Issue`,
             description: body.description || '',
             category: body.category || 'OTHER',
+            custom_category: body.customCategory || null,
             priority: body.priority || 'MEDIUM',
-            status: 'OPEN',
-            property_title: 'Under G Royal Self-Contain Suites',
-            property_address: 'Under G, Ogbomoso',
-            created_at: new Date().toISOString()
+            status: 'SUBMITTED',
+            updates: [],
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
           };
 
-          const existing = JSON.parse(safeStorage.getItem(MAINTENANCE_STORAGE_KEY) || '[]');
-          safeStorage.setItem(MAINTENANCE_STORAGE_KEY, JSON.stringify([ticket, ...existing]));
+          const existing = getAllStoredMaintenanceTickets();
+          saveAllStoredMaintenanceTickets([ticket, ...existing]);
 
           triggerClientNotification({
+            userId: activeUser.id,
             title: 'Maintenance Ticket Submitted',
-            message: `Ticket ${ticket.ticket_code} created. The verified hostel manager has been notified.`,
+            message: `Ticket ${ticket.ticket_code} created.`,
             type: 'MAINTENANCE',
             linkUrl: '/maintenance'
           });
 
           return new Response(JSON.stringify({ success: true, ticket }), {
-            status: 200,
+            status: 201,
             headers: { 'Content-Type': 'application/json' }
           });
         } catch {}
       }
 
-      // 4. SAFESWALK ENDPOINTS
+      // 3. SAFEWALK ENDPOINTS (User-scoped)
       if (urlString.includes('/api/safewalk/active')) {
+        const key = activeUser?.id ? `${SAFEWALK_STORAGE_PREFIX}${activeUser.id}` : '';
         let activeJourney: any = null;
-        try {
-          activeJourney = JSON.parse(safeStorage.getItem(SAFEWALK_STORAGE_KEY) || 'null');
-        } catch {}
+        if (key) {
+          try {
+            activeJourney = JSON.parse(safeStorage.getItem(key) || 'null');
+          } catch {}
+        }
 
         const contacts = [
           { id: 'ct-1', contact_name: 'LAUTECH Security Post 1', phone_number: '+234 803 123 4567', relationship: 'CAMPUS_SECURITY', is_primary: 1 },
@@ -482,20 +710,28 @@ export function setupClientMockApi() {
       }
 
       if (urlString.includes('/api/safewalk/start') && method === 'POST') {
+        if (!activeUser) {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
         const body = JSON.parse(init?.body as string || '{}');
         const durationMinutes = body.estimatedDurationMinutes || 20;
         const journey = {
           id: `sw-${Date.now()}`,
+          user_id: activeUser.id,
           origin_address: body.originAddress || 'LAUTECH Under G Gate',
-          destination_address: body.destinationAddress || 'Adenike Student Lodge',
+          destination_address: body.destinationAddress || 'Student Residence',
           expected_arrival_at: new Date(Date.now() + durationMinutes * 60 * 1000).toISOString(),
           status: 'ACTIVE',
           started_at: new Date().toISOString()
         };
 
-        safeStorage.setItem(SAFEWALK_STORAGE_KEY, JSON.stringify(journey));
+        safeStorage.setItem(`${SAFEWALK_STORAGE_PREFIX}${activeUser.id}`, JSON.stringify(journey));
 
         triggerClientNotification({
+          userId: activeUser.id,
           title: 'SafeWalk™ Escort Started',
           message: `Active monitoring to ${journey.destination_address}. Check-in in ${durationMinutes} mins.`,
           type: 'SECURITY',
@@ -510,51 +746,33 @@ export function setupClientMockApi() {
       }
 
       if (urlString.includes('/api/safewalk/safe') && method === 'POST') {
-        safeStorage.removeItem(SAFEWALK_STORAGE_KEY);
-        triggerClientNotification({
-          title: 'SafeWalk™ Completed',
-          message: 'Safe arrival verified. Emergency contacts notified that you have reached safely.',
-          type: 'SECURITY'
-        });
+        if (activeUser?.id) {
+          safeStorage.removeItem(`${SAFEWALK_STORAGE_PREFIX}${activeUser.id}`);
+          triggerClientNotification({
+            userId: activeUser.id,
+            title: 'SafeWalk™ Completed',
+            message: 'Safe arrival verified. Emergency contacts notified that you have reached safely.',
+            type: 'SECURITY'
+          });
+        }
         return new Response(JSON.stringify({ success: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' }
         });
       }
 
-      // 5. SPLIT RENT ENDPOINTS
+      // 4. SPLIT RENT ENDPOINTS (User-scoped, zero fake seed agreements)
       if (urlString.includes('/api/split-rent/my')) {
+        if (!activeUser) {
+          return new Response(JSON.stringify({ agreements: [], activeShares: [] }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
         let storedAgreements: any[] = [];
         try {
-          storedAgreements = JSON.parse(safeStorage.getItem(SPLITRENT_STORAGE_KEY) || '[]');
+          storedAgreements = JSON.parse(safeStorage.getItem(`${SPLITRENT_STORAGE_PREFIX}${activeUser.id}`) || '[]');
         } catch {}
-
-        if (storedAgreements.length === 0) {
-          storedAgreements = [
-            {
-              id: 'sr-seed-1',
-              agreement_code: 'HE-SPLIT-20261018-9182',
-              property_title: 'Under G Royal Self-Contain Suites',
-              total_rent_amount: 240000,
-              total_participants: 2,
-              creator_id: 'current',
-              status: 'ACTIVE',
-              my_share: {
-                id: 'share-1',
-                share_amount: 120000,
-                share_percentage: 50,
-                payment_status: 'PAID',
-                acceptance_status: 'ACCEPTED'
-              },
-              shares: [
-                { id: 'share-1', participant_name: 'You', participant_email: 'student@lautech.edu.ng', share_amount: 120000, share_percentage: 50, payment_status: 'PAID', acceptance_status: 'ACCEPTED' },
-                { id: 'share-2', participant_name: 'Roommate (Tunde)', participant_email: 'tunde@lautech.edu.ng', share_amount: 120000, share_percentage: 50, payment_status: 'PENDING', acceptance_status: 'ACCEPTED' }
-              ],
-              created_at: new Date(Date.now() - 3 * 3600 * 1000).toISOString()
-            }
-          ];
-          safeStorage.setItem(SPLITRENT_STORAGE_KEY, JSON.stringify(storedAgreements));
-        }
 
         return new Response(JSON.stringify({ agreements: storedAgreements, activeShares: storedAgreements }), {
           status: 200,
@@ -562,7 +780,7 @@ export function setupClientMockApi() {
         });
       }
 
-      // 6. HEALTH CHECK
+      // 5. HEALTH CHECK
       if (urlString.includes('/api/health')) {
         return new Response(JSON.stringify({
           status: 'ok',
@@ -582,5 +800,5 @@ export function setupClientMockApi() {
     return originalFetch(input, init);
   };
 
-  console.log('🛡️ [HOSTEL EASE] Resilient Client Mock API initialized for cloud environments.');
+  console.log('🛡️ [HOSTEL EASE] Resilient User-Isolated Client API initialized.');
 }

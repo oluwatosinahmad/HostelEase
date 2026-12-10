@@ -69,21 +69,28 @@ import { MorePageView } from './components/MorePageView';
 import { safeStorage } from './utils/safeStorage';
 import { DEFAULT_PROPERTIES } from './services/offlineFallback';
 import { ScrollReveal } from './components/ScrollReveal';
+import { lazyWithRetry } from './utils/lazyWithRetry';
+import {
+  getPortalConfigForRole,
+  getDefaultPortalViewForUser,
+  isPortalViewAuthorizedForRole
+} from './utils/portalRouting';
+import { clearApiSessionCaches } from './services/api';
 
-// Dynamic Code Splitting for heavy portals & views (Slashes initial bundle by ~70%!)
-const AdminPortal = lazy(() => import('./components/AdminPortal').then(m => ({ default: m.AdminPortal })));
-const ProviderPortal = lazy(() => import('./components/ProviderPortal').then(m => ({ default: m.ProviderPortal })));
-const CampusMapExplorer = lazy(() => import('./components/CampusMapExplorer').then(m => ({ default: m.CampusMapExplorer })));
-const HostelComparisonModal = lazy(() => import('./components/HostelComparisonModal').then(m => ({ default: m.HostelComparisonModal })));
-const StudentDashboard = lazy(() => import('./components/StudentDashboard').then(m => ({ default: m.StudentDashboard })));
-const StudentInspectionCenter = lazy(() => import('./components/StudentInspectionCenter').then(m => ({ default: m.StudentInspectionCenter })));
-const StudentBookingDashboard = lazy(() => import('./components/StudentBookingDashboard').then(m => ({ default: m.StudentBookingDashboard })));
-const ProviderBookingDashboard = lazy(() => import('./components/ProviderBookingDashboard').then(m => ({ default: m.ProviderBookingDashboard })));
-const StudentPaymentHistory = lazy(() => import('./components/StudentPaymentHistory').then(m => ({ default: m.StudentPaymentHistory })));
-const MessagingCenter = lazy(() => import('./components/MessagingCenter').then(m => ({ default: m.MessagingCenter })));
-const MoveInCenter = lazy(() => import('./components/MoveInCenter').then(m => ({ default: m.MoveInCenter })));
-const AccommodationHistory = lazy(() => import('./components/AccommodationHistory').then(m => ({ default: m.AccommodationHistory })));
-const CommunityHub = lazy(() => import('./components/CommunityHub').then(m => ({ default: m.CommunityHub })));
+// Dynamic Code Splitting with automatic retry for heavy portals & views
+const AdminPortal = lazyWithRetry(() => import('./components/AdminPortal').then(m => ({ default: m.AdminPortal })));
+const ProviderPortal = lazyWithRetry(() => import('./components/ProviderPortal').then(m => ({ default: m.ProviderPortal })));
+const CampusMapExplorer = lazyWithRetry(() => import('./components/CampusMapExplorer').then(m => ({ default: m.CampusMapExplorer })));
+const HostelComparisonModal = lazyWithRetry(() => import('./components/HostelComparisonModal').then(m => ({ default: m.HostelComparisonModal })));
+const StudentDashboard = lazyWithRetry(() => import('./components/StudentDashboard').then(m => ({ default: m.StudentDashboard })));
+const StudentInspectionCenter = lazyWithRetry(() => import('./components/StudentInspectionCenter').then(m => ({ default: m.StudentInspectionCenter })));
+const StudentBookingDashboard = lazyWithRetry(() => import('./components/StudentBookingDashboard').then(m => ({ default: m.StudentBookingDashboard })));
+const ProviderBookingDashboard = lazyWithRetry(() => import('./components/ProviderBookingDashboard').then(m => ({ default: m.ProviderBookingDashboard })));
+const StudentPaymentHistory = lazyWithRetry(() => import('./components/StudentPaymentHistory').then(m => ({ default: m.StudentPaymentHistory })));
+const MessagingCenter = lazyWithRetry(() => import('./components/MessagingCenter').then(m => ({ default: m.MessagingCenter })));
+const MoveInCenter = lazyWithRetry(() => import('./components/MoveInCenter').then(m => ({ default: m.MoveInCenter })));
+const AccommodationHistory = lazyWithRetry(() => import('./components/AccommodationHistory').then(m => ({ default: m.AccommodationHistory })));
+const CommunityHub = lazyWithRetry(() => import('./components/CommunityHub').then(m => ({ default: m.CommunityHub })));
 import { UtilityRadarModal } from './components/UtilityRadarModal';
 import { CampusSafeWalkModal } from './components/CampusSafeWalkModal';
 import { MaintenanceIssueModal } from './components/MaintenanceIssueModal';
@@ -115,12 +122,13 @@ interface Toast {
 }
 
 function MainApp() {
-  const { user, isAuthenticated, isStudent, isProvider, isAdmin, login, logout, loginDemo, impersonateUser, exitImpersonation, isImpersonating, isLoading } = useAuth();
+  const { user, isAuthenticated, isStudent, isProvider, isAdmin, login, logout, refreshSession, loginDemo, impersonateUser, exitImpersonation, isImpersonating, isLoading } = useAuth();
+  const [portalRetryNonce, setPortalRetryNonce] = useState<number>(0);
 
-  // Navigation & View State
-  // Navigation & View State with Hash Routing & History Synchronization
+  // Navigation & View State with Hash Routing, Role Authorization & History Synchronization
   const [currentView, setCurrentView] = useState<AppView>(() => {
     try {
+      const storedUser = safeStorage.getJSON<any | null>('hostel_ease_user', null);
       const hash = window.location.hash;
       if (hash) {
         const videoMatch = hash.match(/^#virtual-tours?\/([^/?#]+)/);
@@ -132,10 +140,20 @@ function MainApp() {
           'bookings', 'payments', 'move-in', 'history', 'more', 'virtual-tours',
           'login', 'signup', 'forgot-password', 'reset-password'
         ];
-        if (validViews.includes(cleanHash)) return cleanHash;
+        if (validViews.includes(cleanHash)) {
+          if (storedUser && !isPortalViewAuthorizedForRole(cleanHash, storedUser)) {
+            return getDefaultPortalViewForUser(storedUser);
+          }
+          return cleanHash;
+        }
       }
       const saved = localStorage.getItem('hostel_ease_current_view') as AppView;
-      if (saved) return saved;
+      if (saved) {
+        if (storedUser && !isPortalViewAuthorizedForRole(saved, storedUser)) {
+          return getDefaultPortalViewForUser(storedUser);
+        }
+        return saved;
+      }
     } catch {}
     return 'home';
   });
@@ -618,23 +636,67 @@ function MainApp() {
     return () => window.removeEventListener('hostel_ease_properties_updated', handlePropsUpdate);
   }, [fetchSavedProperties]);
 
-  // Role-based route guard - soft notification without jarring forced jumps
+  // Strict role-based route guard: never display another role's portal or error screen
   useEffect(() => {
     if (isAuthenticated && user) {
-      if (currentView === 'provider-portal' && user.role !== 'PROVIDER' && (user.role as string) !== 'AGENT') {
-        showToast('Agent Management Center requires an Agent account.', 'info');
-      }
+      const userPortalView = getDefaultPortalViewForUser(user);
+
       if (['login', 'signup', 'forgot-password'].includes(currentView)) {
-        if (user.role === 'PROVIDER' || (user.role as string) === 'AGENT') {
-          setCurrentView('provider-portal');
-        } else if (user.role === 'ADMIN') {
-          setCurrentView('admin-portal');
-        } else {
-          setCurrentView('student-dashboard');
-        }
+        setCurrentView(userPortalView);
+        try {
+          window.history.replaceState({ view: userPortalView }, '', `#${userPortalView}`);
+        } catch {}
+        return;
+      }
+
+      if (!isPortalViewAuthorizedForRole(currentView, user)) {
+        setCurrentView(userPortalView);
+        try {
+          localStorage.setItem('hostel_ease_current_view', userPortalView);
+          window.history.replaceState({ view: userPortalView }, '', `#${userPortalView}`);
+        } catch {}
       }
     }
   }, [currentView, isAuthenticated, user]);
+
+  // Clear stale user view & shortlist immediately on logout so next account never inherits previous portal
+  useEffect(() => {
+    const handleGlobalLogout = () => {
+      setSavedProperties([]);
+      setCurrentView('home');
+      try {
+        localStorage.removeItem('hostel_ease_current_view');
+        window.history.replaceState({ view: 'home' }, '', '/');
+      } catch {}
+    };
+    window.addEventListener('hostel_ease_user_logged_out', handleGlobalLogout);
+    return () => window.removeEventListener('hostel_ease_user_logged_out', handleGlobalLogout);
+  }, []);
+
+  // Portal-Specific Recovery Handler ("Try Again" button):
+  // 1. Rechecks authentication session without logging out valid users on transient errors
+  // 2. Determines the user's actual role
+  // 3. Clears stale caches and retries loading the correct portal for that role
+  const handlePortalRetry = useCallback(async () => {
+    clearApiSessionCaches();
+    const verifiedUser = await refreshSession();
+    const effectiveUser = verifiedUser || user || safeStorage.getJSON<any | null>('hostel_ease_user', null);
+    const targetConfig = getPortalConfigForRole(effectiveUser);
+
+    setPortalRetryNonce(prev => prev + 1);
+    if (effectiveUser) {
+      setCurrentView(targetConfig.portalView);
+      try {
+        localStorage.setItem('hostel_ease_current_view', targetConfig.portalView);
+        window.history.replaceState({ view: targetConfig.portalView }, '', `#${targetConfig.portalView}`);
+      } catch {}
+    } else {
+      setCurrentView('home');
+    }
+  }, [refreshSession, user]);
+
+  const activePortalConfig = getPortalConfigForRole(user);
+  const portalErrorResetKey = `${currentView}-${user?.id || 'guest'}-${activePortalConfig.role}-${portalRetryNonce}`;
 
   // Intelligent Portal Chunk Pre-warming: Preload code-split portal chunks so navigation opens in 0ms
   useEffect(() => {
@@ -2046,20 +2108,24 @@ function MainApp() {
             </div>
           ) : (
             <ErrorBoundary
+              key={`student-portal-eb-${portalErrorResetKey}`}
+              resetKey={portalErrorResetKey}
               isolated
-              title="Student Dashboard"
-              message="Unable to load your student dashboard right now. Please try again."
+              title="Student Portal"
+              message="Unable to load your student portal right now. Please try again."
+              onRetry={handlePortalRetry}
               onReturnHome={() => setCurrentView('home')}
             >
               <Suspense
                 fallback={
                   <div className="flex-1 flex flex-col items-center justify-center min-h-[50vh] p-8">
                     <HostelEaseBrandedLoader />
-                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">Loading student dashboard...</p>
+                    <p className="mt-4 text-xs font-bold text-slate-500 tracking-wider uppercase animate-pulse">Loading student portal...</p>
                   </div>
                 }
               >
                 <StudentDashboard
+                  key={`student-dashboard-${user?.id || 'anon'}-${portalRetryNonce}`}
                   areas={areas}
                   initialTab={studentDashboardTab}
                   onNavigateToSearch={() => {
@@ -2150,9 +2216,12 @@ function MainApp() {
         {currentView === 'provider-portal' && (
           isProvider ? (
             <ErrorBoundary
+              key={`agent-portal-eb-${portalErrorResetKey}`}
+              resetKey={portalErrorResetKey}
               isolated
               title="Agent Management Center"
               message="Unable to load your agent portal right now. Please try again."
+              onRetry={handlePortalRetry}
               onReturnHome={() => setCurrentView('home')}
             >
               <Suspense
@@ -2164,6 +2233,7 @@ function MainApp() {
                 }
               >
                 <ProviderPortal
+                  key={`provider-portal-${user?.id || 'anon'}-${portalRetryNonce}`}
                   areas={areas}
                   onOpenConversation={handleOpenConversation}
                   onShowToast={showToast}
@@ -2204,9 +2274,12 @@ function MainApp() {
         {currentView === 'admin-portal' && (
           isAdmin ? (
             <ErrorBoundary
+              key={`admin-portal-eb-${portalErrorResetKey}`}
+              resetKey={portalErrorResetKey}
               isolated
               title="Admin Command Portal"
               message="Unable to load the admin portal right now. Please try again."
+              onRetry={handlePortalRetry}
               onReturnHome={() => setCurrentView('home')}
             >
               <Suspense
@@ -2218,6 +2291,7 @@ function MainApp() {
                 }
               >
                 <AdminPortal
+                  key={`admin-portal-${user?.id || 'anon'}-${portalRetryNonce}`}
                   areas={areas}
                   onShowToast={showToast}
                   onNavigateView={setCurrentView}
@@ -2792,12 +2866,41 @@ function MainApp() {
   );
 }
 
+function RoleAwareRootBoundary({ children }: { children: React.ReactNode }) {
+  const { user, refreshSession } = useAuth();
+  const portalConfig = getPortalConfigForRole(user);
+
+  const handleRootRetry = async () => {
+    clearApiSessionCaches();
+    const refreshed = await refreshSession();
+    const resolved = getPortalConfigForRole(refreshed || user);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('hostel_ease_current_view', resolved.portalView);
+        window.history.replaceState({ view: resolved.portalView }, '', resolved.portalView === 'home' ? '/' : `#${resolved.portalView}`);
+      } catch {}
+      window.location.reload();
+    }
+  };
+
+  return (
+    <ErrorBoundary
+      resetKey={`${user?.id || 'guest'}-${portalConfig.role}`}
+      title={portalConfig.title}
+      message={portalConfig.errorMessage}
+      onRetry={handleRootRetry}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
+
 export default function App() {
   return (
-    <ErrorBoundary>
-      <AuthProvider>
+    <AuthProvider>
+      <RoleAwareRootBoundary>
         <MainApp />
-      </AuthProvider>
-    </ErrorBoundary>
+      </RoleAwareRootBoundary>
+    </AuthProvider>
   );
 }

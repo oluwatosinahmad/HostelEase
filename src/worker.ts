@@ -554,11 +554,25 @@ export default {
     // Public / Provider / Admin 4K Video Tour Endpoints
     if ((pathname === '/api/videos' || pathname === '/api/provider/videos') && request.method === 'GET') {
       const authUser = parseAuth(request);
-      const isProvider = authUser && (authUser.role === 'PROVIDER' || authUser.role === 'AGENT' || authUser.role === 'LANDLORD');
+      if (pathname === '/api/provider/videos' && !authUser) {
+        return jsonResponse({ error: 'Unauthorized', videos: [], counts: { total: 0, pending: 0, verified: 0, rejected: 0 } }, 401);
+      }
+      const role = String(authUser?.role || '').toUpperCase();
+      const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'OWNER';
+      const isProvider = role === 'PROVIDER' || role === 'AGENT' || role === 'LANDLORD';
 
       let list = [...edgeVideos];
-      if (isProvider && pathname === '/api/provider/videos') {
-        list = list.filter(v => v.agent_id === authUser.id || v.agentId === authUser.id);
+      if (pathname === '/api/provider/videos' && !isAdmin) {
+        if (isProvider && authUser) {
+          const ownedPropIds = new Set(
+            edgeProperties
+              .filter(p => (p.provider_id || p.providerId || p.provider?.id) === authUser.id)
+              .map(p => p.id)
+          );
+          list = list.filter(v => (v.agent_id || v.agentId) === authUser.id || ownedPropIds.has(v.property_id || v.propertyId));
+        } else {
+          list = [];
+        }
       }
 
       const counts = {
@@ -700,10 +714,11 @@ export default {
       return jsonResponse({ success: true, message: 'Video rejected with feedback', status: 'REJECTED', isVerified: 0, rejectionReason: notes });
     }
 
-    // 6. SAVED HOSTELS (SHORTLIST) ENDPOINTS
+    // 6. SAVED HOSTELS (SHORTLIST) ENDPOINTS (Strictly Authenticated & User-Isolated)
     if ((pathname === '/api/saved' || pathname === '/api/saved-properties') && request.method === 'GET') {
       const user = parseAuth(request);
-      const userId = user?.id || 'current';
+      if (!user) return jsonResponse({ error: 'Unauthorized', savedProperties: [], total: 0 }, 401);
+      const userId = user.id;
 
       const userSavedRows = edgeSavedProperties.filter(sp => sp.user_id === userId || sp.userId === userId);
       const savedPropIds = new Set(userSavedRows.map(sp => sp.property_id || sp.propertyId));
@@ -726,7 +741,8 @@ export default {
 
     if ((pathname === '/api/saved' || pathname === '/api/saved-properties' || pathname.startsWith('/api/saved/')) && request.method === 'POST') {
       const user = parseAuth(request);
-      const userId = user?.id || 'user-student-1';
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const userId = user.id;
       let propertyId = '';
       let notes = '';
 
@@ -767,7 +783,8 @@ export default {
 
     if ((pathname === '/api/saved' || pathname === '/api/saved-properties' || pathname.startsWith('/api/saved/') || pathname.startsWith('/api/saved-properties/')) && request.method === 'DELETE') {
       const user = parseAuth(request);
-      const userId = user?.id || 'user-student-1';
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const userId = user.id;
       let propertyId = '';
 
       if (pathname.startsWith('/api/saved/')) {
@@ -979,28 +996,203 @@ export default {
       return jsonResponse({ areas: enrichedAreas });
     }
 
-    // 9. BOOKINGS & INSPECTIONS
+    // 9. BOOKINGS, INSPECTIONS & PROVIDER DASHBOARD (STRICT OWNERSHIP ENFORCEMENT)
+    const getOwnedPropertyIds = (ownerId: string, ownerEmail?: string) => {
+      const cleanEmail = (ownerEmail || '').toLowerCase().trim();
+      return new Set(
+        edgeProperties
+          .filter(p => {
+            const pId = p.provider_id || p.providerId || p.provider?.id || '';
+            const pEmail = String(p.providerEmail || p.provider?.email || '').toLowerCase().trim();
+            return (ownerId && pId === ownerId) || (cleanEmail && pEmail && pEmail === cleanEmail);
+          })
+          .map(p => p.id)
+      );
+    };
+
+    const isProviderUser = (u: any) => ['PROVIDER', 'LANDLORD', 'AGENT'].includes(String(u?.role || '').toUpperCase());
+    const isAdminUser = (u: any) => ['ADMIN', 'SUPER_ADMIN', 'OWNER'].includes(String(u?.role || '').toUpperCase());
+
+    if (pathname === '/api/provider/properties' && request.method === 'GET') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized', properties: [] }, 401);
+      if (!isProviderUser(user) && !isAdminUser(user)) {
+        return jsonResponse({ error: 'Forbidden: Agent account required' }, 403);
+      }
+      const ownedIds = getOwnedPropertyIds(user.id, user.email);
+      const mine = isAdminUser(user) ? edgeProperties : edgeProperties.filter(p => ownedIds.has(p.id));
+      return jsonResponse({ properties: mine, total: mine.length });
+    }
+
+    if ((pathname === '/api/provider/dashboard' || pathname === '/api/provider/dashboard/stats') && request.method === 'GET') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!isProviderUser(user) && !isAdminUser(user)) {
+        return jsonResponse({ error: 'Forbidden: Agent account required' }, 403);
+      }
+      const requestedPropId = url.searchParams.get('propertyId');
+      const ownedIds = getOwnedPropertyIds(user.id, user.email);
+      let myProps = edgeProperties.filter(p => ownedIds.has(p.id));
+      if (requestedPropId && requestedPropId !== 'all') {
+        if (!isAdminUser(user) && !ownedIds.has(requestedPropId)) {
+          return jsonResponse({ error: 'Unauthorized to view dashboard for this hostel' }, 403);
+        }
+        myProps = myProps.filter(p => p.id === requestedPropId);
+      }
+
+      const propIdSet = new Set(myProps.map(p => p.id));
+      const myBookings = edgeBookings.filter(b => {
+        const bProv = b.providerId || b.provider_id || '';
+        const bProp = b.propertyId || b.property_id || '';
+        const belongs = bProv === user.id || (bProp && ownedIds.has(bProp));
+        if (!belongs) return false;
+        return !requestedPropId || requestedPropId === 'all' || propIdSet.has(bProp);
+      });
+      const myInspections = edgeInspections.filter(i => {
+        const iProv = i.providerId || i.provider_id || '';
+        const iProp = i.propertyId || i.property_id || '';
+        const belongs = iProv === user.id || (iProp && ownedIds.has(iProp));
+        if (!belongs) return false;
+        return !requestedPropId || requestedPropId === 'all' || propIdSet.has(iProp);
+      });
+
+      const totalCapacity = myProps.reduce((sum, p) => sum + (Number(p.totalRooms || p.total_rooms) || 0), 0);
+      const availableSpaces = myProps.reduce((sum, p) => sum + (Number(p.availableRooms ?? p.totalRooms ?? p.total_rooms) || 0), 0);
+      const totalRevenue = myBookings
+        .filter(b => (b.paymentStatus || b.payment_status) === 'PAID')
+        .reduce((sum, b) => sum + (Number(b.totalCost || b.total_cost) || 0), 0);
+
+      return jsonResponse({
+        stats: {
+          totalHostels: myProps.length,
+          activeHostels: myProps.filter(p => (p.verificationStatus || p.verification_status) === 'APPROVED').length,
+          pendingApproval: myProps.filter(p => (p.verificationStatus || p.verification_status) === 'PENDING_REVIEW').length,
+          drafts: myProps.filter(p => (p.verificationStatus || p.verification_status) === 'DRAFT').length,
+          totalCapacity,
+          availableSpaces,
+          occupiedSpaces: Math.max(0, totalCapacity - availableSpaces),
+          reservedSpaces: myBookings.filter(b => b.status === 'PENDING').length,
+          pendingBookings: myBookings.filter(b => b.status === 'PENDING').length,
+          confirmedBookings: myBookings.filter(b => b.status === 'CONFIRMED').length,
+          upcomingInspections: myInspections.filter(i => i.status === 'CONFIRMED').length,
+          pendingInspections: myInspections.filter(i => i.status === 'PENDING').length,
+          totalRevenue,
+          verificationStatus: user.accountStatus === 'ACTIVE' || user.status === 'ACTIVE' ? 'APPROVED' : 'PENDING',
+          unreadMessages: 0
+        },
+        properties: myProps,
+        actionRequired: [],
+        qualityAlerts: [],
+        onboarding: { completed: myProps.length > 0, step: myProps.length > 0 ? 4 : 1 }
+      });
+    }
+
+    if (pathname === '/api/provider/performance' && request.method === 'GET') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!isProviderUser(user) && !isAdminUser(user)) {
+        return jsonResponse({ error: 'Forbidden' }, 403);
+      }
+      const ownedIds = getOwnedPropertyIds(user.id, user.email);
+      const myBookings = edgeBookings.filter(b => (b.providerId || b.provider_id) === user.id || ownedIds.has(b.propertyId || b.property_id));
+      const myInspections = edgeInspections.filter(i => (i.providerId || i.provider_id) === user.id || ownedIds.has(i.propertyId || i.property_id));
+      const myReviews = edgeReviews.filter(r => ownedIds.has(r.propertyId || r.property_id));
+      const avgRating = myReviews.length > 0
+        ? (myReviews.reduce((s, r) => s + (Number(r.rating) || 0), 0) / myReviews.length).toFixed(1)
+        : '0.0';
+
+      return jsonResponse({
+        funnel: {
+          views: 0,
+          saves: edgeSavedProperties.filter(sp => ownedIds.has(sp.property_id || sp.propertyId)).length,
+          inspections: myInspections.length,
+          bookingRequests: myBookings.length,
+          confirmedBookings: myBookings.filter(b => b.status === 'CONFIRMED').length
+        },
+        reviews: {
+          averageRating: avgRating,
+          count: myReviews.length,
+          items: myReviews
+        },
+        summary: {
+          totalViews: 0,
+          totalInquiries: 0,
+          totalInspections: myInspections.length,
+          totalBookings: myBookings.length,
+          conversionRate: '0.0%'
+        },
+        trends: []
+      });
+    }
+
+    if (pathname === '/api/payments/provider/financials' && request.method === 'GET') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!isProviderUser(user) && !isAdminUser(user)) {
+        return jsonResponse({ error: 'Forbidden' }, 403);
+      }
+      const ownedIds = getOwnedPropertyIds(user.id, user.email);
+      const paidBookings = edgeBookings.filter(b =>
+        ((b.providerId || b.provider_id) === user.id || ownedIds.has(b.propertyId || b.property_id)) &&
+        (b.paymentStatus || b.payment_status) === 'PAID'
+      );
+      const totalEarnings = paidBookings.reduce((s, b) => s + (Number(b.totalCost || b.total_cost) || 0), 0);
+      return jsonResponse({
+        financials: {
+          totalEarnings,
+          pendingPayouts: 0,
+          availableBalance: totalEarnings,
+          totalBookingsCount: paidBookings.length,
+          successfulPayoutsCount: 0
+        },
+        payments: [],
+        payouts: []
+      });
+    }
+
     if (pathname === '/api/bookings' && request.method === 'GET') {
       const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized', bookings: [], total: 0 }, 401);
       let list = [...edgeBookings];
-      if (user && user.role === 'STUDENT') {
-        list = list.filter(b => b.studentId === user.id || b.student_id === user.id);
-      } else if (user && ['PROVIDER', 'LANDLORD', 'AGENT'].includes(user.role)) {
-        list = list.filter(b => b.providerId === user.id || b.provider_id === user.id);
+      if (String(user.role || '').toUpperCase() === 'STUDENT') {
+        list = list.filter(b => (b.studentId || b.student_id) === user.id);
+      } else if (isProviderUser(user)) {
+        const ownedIds = getOwnedPropertyIds(user.id, user.email);
+        list = list.filter(b => (b.providerId || b.provider_id) === user.id || ownedIds.has(b.propertyId || b.property_id));
+      } else if (!isAdminUser(user)) {
+        list = [];
       }
       return jsonResponse({ bookings: list, total: list.length });
     }
 
     if (pathname === '/api/inspections' && request.method === 'GET') {
-      return jsonResponse({ inspections: edgeInspections, total: edgeInspections.length });
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized', inspections: [], total: 0 }, 401);
+      let list = [...edgeInspections];
+      if (String(user.role || '').toUpperCase() === 'STUDENT') {
+        list = list.filter(i => (i.studentId || i.student_id) === user.id);
+      } else if (isProviderUser(user)) {
+        const ownedIds = getOwnedPropertyIds(user.id, user.email);
+        list = list.filter(i => (i.providerId || i.provider_id) === user.id || ownedIds.has(i.propertyId || i.property_id));
+      } else if (!isAdminUser(user)) {
+        list = [];
+      }
+      return jsonResponse({ inspections: list, total: list.length });
     }
 
     if (pathname === '/api/inspections' && request.method === 'POST') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
       try {
         const body = await request.json() as any;
+        const prop = edgeProperties.find(p => p.id === body.propertyId);
         const newInsp = {
           id: `insp-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           ...body,
+          studentId: user.id,
+          student_id: user.id,
+          providerId: prop?.provider_id || prop?.providerId || body.providerId || '',
+          provider_id: prop?.provider_id || prop?.providerId || body.providerId || '',
           status: 'PENDING',
           created_at: new Date().toISOString()
         };
@@ -1011,10 +1203,11 @@ export default {
       }
     }
 
-    // 10. NOTIFICATIONS, REVIEWS, REPORTS, COMMUNITY & MAINTENANCE
+    // 10. NOTIFICATIONS, REVIEWS, REPORTS, COMMUNITY & MAINTENANCE (STRICT OWNERSHIP)
     if (pathname === '/api/notifications' && request.method === 'GET') {
       const user = parseAuth(request);
-      const userNotifs = edgeNotifications.filter(n => !user || n.userId === user.id || n.userId === 'current');
+      if (!user) return jsonResponse({ error: 'Unauthorized', notifications: [], unreadCount: 0 }, 401);
+      const userNotifs = edgeNotifications.filter(n => n.userId === user.id);
       return jsonResponse({
         notifications: userNotifs,
         unreadCount: userNotifs.filter(n => !n.isRead).length
@@ -1023,7 +1216,8 @@ export default {
 
     if (pathname === '/api/notifications/unread-count' && request.method === 'GET') {
       const user = parseAuth(request);
-      const userNotifs = edgeNotifications.filter(n => !user || n.userId === user.id || n.userId === 'current');
+      if (!user) return jsonResponse({ error: 'Unauthorized', unreadCount: 0 }, 401);
+      const userNotifs = edgeNotifications.filter(n => n.userId === user.id);
       return jsonResponse({
         unreadCount: userNotifs.filter(n => !n.isRead).length
       });
@@ -1058,8 +1252,136 @@ export default {
       return jsonResponse({ questions: ((snapshotData as any).community_questions || []) });
     }
 
-    if (pathname === '/api/maintenance' && request.method === 'GET') {
-      return jsonResponse({ tickets: edgeMaintenance, total: edgeMaintenance.length });
+    const canAccessMaintenanceTicket = (ticket: any, user: any): boolean => {
+      if (isAdminUser(user)) return true;
+      const cleanEmail = (user.email || '').toLowerCase().trim();
+      if (String(user.role || '').toUpperCase() === 'STUDENT') {
+        const sId = ticket.student_id || ticket.studentId || '';
+        const sEmail = String(ticket.student_email || ticket.studentEmail || '').toLowerCase().trim();
+        return Boolean((user.id && sId === user.id) || (cleanEmail && sEmail === cleanEmail));
+      }
+      if (isProviderUser(user)) {
+        const pId = ticket.provider_id || ticket.providerId || '';
+        const pEmail = String(ticket.provider_email || ticket.providerEmail || '').toLowerCase().trim();
+        const ownedIds = getOwnedPropertyIds(user.id, user.email);
+        const propId = ticket.property_id || ticket.propertyId || '';
+        return Boolean((user.id && pId === user.id) || (cleanEmail && pEmail === cleanEmail) || (propId && ownedIds.has(propId)));
+      }
+      return false;
+    };
+
+    if (pathname === '/api/maintenance/properties' && request.method === 'GET') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (isProviderUser(user)) {
+        const ownedIds = getOwnedPropertyIds(user.id, user.email);
+        const mine = edgeProperties
+          .filter(p => ownedIds.has(p.id))
+          .map(p => ({ id: p.id, title: p.title, address: p.address || '' }));
+        return jsonResponse({ properties: mine });
+      }
+      const active = edgeProperties.map(p => ({
+        id: p.id,
+        title: p.title,
+        address: p.address || '',
+        provider_id: p.provider_id || p.providerId || p.provider?.id || ''
+      }));
+      return jsonResponse({ bookedProperties: [], allProperties: active });
+    }
+
+    if ((pathname === '/api/maintenance/tickets' || pathname === '/api/maintenance') && request.method === 'GET') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized', tickets: [], total: 0 }, 401);
+      const ownedTickets = edgeMaintenance.filter(t => canAccessMaintenanceTicket(t, user));
+      return jsonResponse({ tickets: ownedTickets, total: ownedTickets.length });
+    }
+
+    if (pathname === '/api/maintenance/tickets' && request.method === 'POST') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      try {
+        const body = await request.json() as any;
+        const prop = body.propertyId ? edgeProperties.find(p => p.id === body.propertyId) : null;
+        const providerId = body.providerId || prop?.provider_id || prop?.providerId || prop?.provider?.id || (isProviderUser(user) ? user.id : '');
+        const providerEmail = String(body.providerEmail || prop?.providerEmail || prop?.provider?.email || (isProviderUser(user) ? user.email : '')).toLowerCase().trim();
+
+        if (isProviderUser(user) && providerId && providerId !== user.id && providerEmail !== (user.email || '').toLowerCase()) {
+          return jsonResponse({ error: 'You are only authorized to create maintenance issues for your own properties' }, 403);
+        }
+
+        const ticket = {
+          id: `mnt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          ticket_code: `HE-MNT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(10000 + Math.random() * 90000)}`,
+          student_id: String(user.role || '').toUpperCase() === 'STUDENT' ? user.id : (body.studentId || user.id),
+          student_email: String(user.role || '').toUpperCase() === 'STUDENT' ? (user.email || '') : (body.studentEmail || user.email || ''),
+          student_name: user.fullName || 'User',
+          provider_id: providerId,
+          provider_email: providerEmail,
+          property_id: body.propertyId || '',
+          property_title: prop?.title || body.propertyTitle || 'Hostel Property',
+          property_address: prop?.address || body.propertyAddress || '',
+          room_number: body.roomNumber || '',
+          category: body.category || 'OTHER',
+          custom_category: body.customCategory || null,
+          description: body.description || '',
+          priority: body.priority || 'MEDIUM',
+          status: 'SUBMITTED',
+          updates: [],
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        };
+        edgeMaintenance.unshift(ticket);
+        return jsonResponse({ success: true, message: 'Issue Report Submitted Successfully', ticket }, 201);
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    if (pathname.startsWith('/api/maintenance/tickets/') && pathname.endsWith('/status') && request.method === 'PATCH') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const id = pathname.replace('/api/maintenance/tickets/', '').replace('/status', '');
+      const ticket = edgeMaintenance.find(t => t.id === id || t.ticket_code === id);
+      if (!ticket) return jsonResponse({ error: 'Maintenance ticket not found' }, 404);
+      if (!canAccessMaintenanceTicket(ticket, user)) return jsonResponse({ error: 'Unauthorized' }, 403);
+      const body = await request.json().catch(() => ({})) as any;
+      ticket.status = body.status || ticket.status;
+      ticket.updated_at = new Date().toISOString();
+      return jsonResponse({ success: true, message: 'Ticket status updated', ticket });
+    }
+
+    if (pathname.startsWith('/api/maintenance/tickets/') && pathname.endsWith('/updates') && request.method === 'POST') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const id = pathname.replace('/api/maintenance/tickets/', '').replace('/updates', '');
+      const ticket = edgeMaintenance.find(t => t.id === id || t.ticket_code === id);
+      if (!ticket) return jsonResponse({ error: 'Maintenance ticket not found' }, 404);
+      if (!canAccessMaintenanceTicket(ticket, user)) return jsonResponse({ error: 'Unauthorized' }, 403);
+      const body = await request.json().catch(() => ({})) as any;
+      const update = {
+        id: `mnt-upd-${Date.now()}`,
+        ticket_id: ticket.id,
+        sender_id: user.id,
+        sender_role: user.role,
+        sender_name: user.fullName || 'User',
+        message: body.message || '',
+        status_change: body.statusChange || null,
+        created_at: new Date().toISOString()
+      };
+      ticket.updates = Array.isArray(ticket.updates) ? [...ticket.updates, update] : [update];
+      if (body.statusChange) ticket.status = body.statusChange;
+      ticket.updated_at = new Date().toISOString();
+      return jsonResponse({ success: true, message: 'Update recorded', update, ticket });
+    }
+
+    if (pathname.startsWith('/api/maintenance/tickets/') && request.method === 'GET') {
+      const user = parseAuth(request);
+      if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const id = pathname.replace('/api/maintenance/tickets/', '');
+      const ticket = edgeMaintenance.find(t => t.id === id || t.ticket_code === id);
+      if (!ticket) return jsonResponse({ error: 'Maintenance ticket not found' }, 404);
+      if (!canAccessMaintenanceTicket(ticket, user)) return jsonResponse({ error: 'Unauthorized' }, 403);
+      return jsonResponse({ ticket, updates: ticket.updates || [] });
     }
 
     if (pathname === '/api/admin/system/health' && request.method === 'GET') {

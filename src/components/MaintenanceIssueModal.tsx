@@ -30,7 +30,7 @@ import {
   Image as ImageIcon,
   Trash2
 } from 'lucide-react';
-import { getAuthToken, api } from '../services/api';
+import { API_BASE, getAuthToken, api } from '../services/api';
 
 interface MaintenanceIssueModalProps {
   isOpen: boolean;
@@ -85,12 +85,23 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
   const [ticketSearchQuery, setTicketSearchQuery] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Wipe previous user's state immediately on account change or logout
+  useEffect(() => {
+    setTickets([]);
+    setSelectedTicket(null);
+    setUpdates([]);
+    setProperties([]);
+    setPropertyId('');
+    setCreatedTicketData(null);
+    setCreatedTicketCode(null);
+  }, [currentUser?.id, currentUser?.email]);
+
   // Fetch properties and tickets on mount or open
   useEffect(() => {
     if (!isOpen) return;
     fetchProperties();
     fetchTickets();
-  }, [isOpen]);
+  }, [isOpen, currentUser?.id]);
 
   const getHeaders = () => {
     const token = getAuthToken();
@@ -107,12 +118,12 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
   const fetchProperties = async () => {
     setLoadingProperties(true);
     try {
-      const res = await fetch('/api/maintenance/properties', { headers: getHeaders() });
+      const res = await fetch(`${API_BASE}/maintenance/properties`, { headers: getHeaders() });
       if (res.ok) {
         const data = await res.json();
-        const list = (data.bookedProperties?.length > 0)
-          ? data.bookedProperties
-          : (data.allProperties || []);
+        const list = Array.isArray(data.properties)
+          ? data.properties
+          : (data.bookedProperties?.length > 0 ? data.bookedProperties : (data.allProperties || []));
         setProperties(list);
         if (list.length > 0 && !propertyId) {
           setPropertyId(list[0].id);
@@ -128,13 +139,11 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
   const fetchTickets = async () => {
     setLoadingTickets(true);
     try {
-      const res = await fetch('/api/maintenance/tickets', { headers: getHeaders() });
-      if (res.ok) {
-        const data = await res.json();
-        setTickets(data.tickets || []);
-      }
+      const data = await api.maintenance.getTickets();
+      setTickets(data.tickets || []);
     } catch (err) {
       console.error('Failed to fetch tickets:', err);
+      setTickets([]);
     } finally {
       setLoadingTickets(false);
     }
@@ -142,9 +151,8 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
 
   const fetchTicketDetail = async (ticketId: string) => {
     try {
-      const res = await fetch(`/api/maintenance/tickets/${ticketId}`, { headers: getHeaders() });
-      if (res.ok) {
-        const data = await res.json();
+      const data = await api.maintenance.getTicket(ticketId);
+      if (data?.ticket) {
         setSelectedTicket(data.ticket);
         setUpdates(data.updates || []);
         setActiveTab('detail');
@@ -219,7 +227,7 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
         ...(attachmentUrl.trim() ? [attachmentUrl.trim()] : [])
       ];
 
-      const res = await fetch('/api/maintenance/tickets', {
+      const res = await fetch(`${API_BASE}/maintenance/tickets`, {
         method: 'POST',
         headers: getHeaders(),
         body: JSON.stringify({
@@ -246,6 +254,7 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
       setAttachmentUrl('');
       setUploadedMedia([]);
       fetchTickets();
+      window.dispatchEvent(new CustomEvent('hostel_ease_maintenance_updated', { detail: data.ticket }));
     } catch (err: any) {
       onShowToast(err.message || 'Error creating maintenance ticket', 'error');
     } finally {
@@ -259,7 +268,7 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
 
     setSubmittingUpdate(true);
     try {
-      const res = await fetch(`/api/maintenance/tickets/${selectedTicket.id}/updates`, {
+      const res = await fetch(`${API_BASE}/maintenance/tickets/${selectedTicket.id}/updates`, {
         method: 'POST',
         headers: getHeaders(),
         body: JSON.stringify({ message: newUpdateMessage.trim() })
@@ -269,6 +278,7 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
         setNewUpdateMessage('');
         fetchTicketDetail(selectedTicket.id);
         fetchTickets();
+        window.dispatchEvent(new CustomEvent('hostel_ease_maintenance_updated'));
         onShowToast('Note added to ticket timeline.', 'success');
       }
     } catch (err) {
@@ -281,7 +291,7 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
   const handleStatusChange = async (newStatus: string) => {
     if (!selectedTicket) return;
     try {
-      const res = await fetch(`/api/maintenance/tickets/${selectedTicket.id}/status`, {
+      const res = await fetch(`${API_BASE}/maintenance/tickets/${selectedTicket.id}/status`, {
         method: 'PATCH',
         headers: getHeaders(),
         body: JSON.stringify({ status: newStatus })
@@ -291,6 +301,7 @@ export const MaintenanceIssueModal: React.FC<MaintenanceIssueModalProps> = ({
         onShowToast(`Ticket status updated to ${newStatus}`, 'success');
         fetchTicketDetail(selectedTicket.id);
         fetchTickets();
+        window.dispatchEvent(new CustomEvent('hostel_ease_maintenance_updated'));
       }
     } catch (err) {
       onShowToast('Failed to update status.', 'error');

@@ -9,7 +9,7 @@
  * 5. Offline fallback only for essential static app shell.
  */
 
-const CACHE_NAME = 'hostel-ease-pwa-v13-live';
+const CACHE_NAME = 'hostel-ease-pwa-v14-live';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
@@ -102,7 +102,12 @@ self.addEventListener('fetch', (event) => {
         if (!networkResponse || networkResponse.status !== 200) {
           return networkResponse;
         }
-        // Cache built production assets
+        const contentType = (networkResponse.headers.get('content-type') || '').toLowerCase();
+        // NEVER cache HTML SPA fallbacks returned for stale JS/CSS asset URLs
+        if (url.includes('/assets/') && contentType.includes('text/html')) {
+          return networkResponse;
+        }
+        // Cache genuine built production assets
         if (
           url.includes('/assets/') ||
           url.endsWith('.woff2') ||

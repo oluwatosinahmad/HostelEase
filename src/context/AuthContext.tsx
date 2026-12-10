@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { User, UserRole } from '../types/hostelEase';
-import { api, setActiveAuthToken } from '../services/api';
+import { api, setActiveAuthToken, clearApiSessionCaches } from '../services/api';
 import { safeStorage } from '../utils/safeStorage';
 import { realtimeClient } from '../services/realtime';
 import { supabase, isSupabaseConfigured } from '../services/supabase';
@@ -16,6 +16,7 @@ interface AuthContextType {
   forgotPassword: (email: string) => Promise<{ success: boolean; message: string; email?: string }>;
   resetPassword: (email: string, newPassword: string, code?: string, token?: string) => Promise<void>;
   logout: () => void;
+  refreshSession: () => Promise<User | null>;
   updateProfile: (data: any) => Promise<void>;
   loginDemo: (role: UserRole) => Promise<User>;
   impersonateUser: (targetUser: User) => void;
@@ -146,6 +147,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         role: role || (isExplicitAdmin ? 'ADMIN' : undefined),
         requestedRole: role || (isExplicitAdmin ? 'ADMIN' : undefined)
       });
+      clearApiSessionCaches();
       safeStorage.setItem('hostel_ease_token', res.token, true);
       safeStorage.setJSON('hostel_ease_user', res.user, true);
       setActiveAuthToken(res.token);
@@ -205,6 +207,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       const res = await api.auth.register(data);
       if (res.token && res.user) {
+        clearApiSessionCaches();
         safeStorage.setItem('hostel_ease_token', res.token, true);
         safeStorage.setJSON('hostel_ease_user', res.user, true);
         setActiveAuthToken(res.token);
@@ -316,12 +319,45 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     await api.auth.resetPassword({ email: cleanEmail, newPassword, code: cleanCode || undefined, token: token || undefined });
   };
 
+  const refreshSession = async (): Promise<User | null> => {
+    const savedToken = safeStorage.getItem('hostel_ease_token') || token;
+    const storedUser = safeStorage.getJSON<User | null>('hostel_ease_user', null) || user;
+    if (!savedToken && !storedUser) {
+      return null;
+    }
+    try {
+      const { user: fetchedUser } = await api.auth.getMe();
+      if (fetchedUser) {
+        setUser(fetchedUser);
+        if (savedToken) {
+          setToken(savedToken);
+          setActiveAuthToken(savedToken);
+        }
+        safeStorage.setJSON('hostel_ease_user', fetchedUser, true);
+        return fetchedUser;
+      }
+    } catch (err) {
+      console.warn('[refreshSession] Preserving valid local session after transient error:', err);
+    }
+    // Preserve valid authenticated user on temporary failure (never log out or change role)
+    if (storedUser) {
+      setUser(storedUser);
+      if (savedToken) {
+        setToken(savedToken);
+        setActiveAuthToken(savedToken);
+      }
+      return storedUser;
+    }
+    return null;
+  };
+
   const logout = () => {
     if (isSupabaseConfigured()) {
       supabase.auth.signOut().catch(() => {});
     }
     api.presence.setOffline().catch(() => {});
     realtimeClient.disconnect();
+    clearApiSessionCaches();
     safeStorage.purgeUserSessionData();
     setActiveAuthToken(null);
     setToken(null);
@@ -385,6 +421,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     forgotPassword,
     resetPassword,
     logout,
+    refreshSession,
     updateProfile,
     loginDemo,
     impersonateUser,

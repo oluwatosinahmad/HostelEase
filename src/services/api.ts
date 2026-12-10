@@ -139,6 +139,14 @@ export function getMediaUrl(url?: string | null): string {
 const apiCache = new Map<string, { data: any; timestamp: number }>();
 const CACHE_TTL = 45000; // 45 seconds for public queries
 
+/**
+ * Clears all in-memory API caches when switching accounts or logging out
+ * so stale responses never appear for the next authenticated user.
+ */
+export function clearApiSessionCaches(): void {
+  apiCache.clear();
+}
+
 // Safe automatic purge of legacy un-scoped demo items from previous platform versions
 try {
   if (typeof window !== 'undefined' && window.localStorage) {
@@ -1018,9 +1026,14 @@ function generateOfflineFallbackResponse(url?: string): any {
     };
   }
 
-  // Notifications
+  // Notifications (Strict empty fallback — never inject fake logs into new accounts)
   if (cleanUrl.includes('/notifications')) {
-    return { notifications: DEFAULT_NOTIFICATION_LOGS || [], unreadCount: 0, message: 'Notifications marked as read' };
+    return { notifications: [], unreadCount: 0, message: 'Notifications marked as read' };
+  }
+
+  // Maintenance Tickets (Strict empty fallback — never inject fake seed tickets)
+  if (cleanUrl.includes('/maintenance/tickets')) {
+    return { tickets: [], updates: [] };
   }
 
   // Student Dashboard & Preferences
@@ -1040,16 +1053,25 @@ function generateOfflineFallbackResponse(url?: string): any {
     return { preferences: { priceAlerts: true, bookingUpdates: true, recommendations: true } };
   }
 
-  // Provider / Landlord Portal
+  // Provider / Landlord Portal (Zero fake fallback metrics for accounts without records)
   if (cleanUrl.includes('/provider/financials')) {
     return {
       financials: {
-        totalEarnings: 1250000,
-        pendingPayouts: 180000,
-        availableBalance: 1070000,
-        totalBookingsCount: 8,
-        successfulPayoutsCount: 4
-      }
+        totalEarnings: 0,
+        pendingPayouts: 0,
+        availableBalance: 0,
+        totalBookingsCount: 0,
+        successfulPayoutsCount: 0
+      },
+      summary: {
+        totalEarnings: 0,
+        pendingPayouts: 0,
+        availableBalance: 0,
+        totalBookingsCount: 0,
+        successfulPayoutsCount: 0
+      },
+      payments: [],
+      payouts: []
     };
   }
   if (cleanUrl.includes('/provider/payout-accounts')) {
@@ -1091,13 +1113,16 @@ function generateOfflineFallbackResponse(url?: string): any {
   }
   if (cleanUrl.includes('/provider')) {
     const user = getCurrentUser();
-    const props = getLocalProperties(user?.id);
-    const totalCapacity = props.reduce((sum, p) => sum + (Number(p.totalRooms) || (p.rooms?.length || 1)), 0);
-    const availableSpaces = props.reduce((sum, p) => sum + (Number((p as any).availableRooms ?? p.totalRooms) || 1), 0);
-    const totalRevenue = props.reduce((sum, p) => sum + (p.priceSummary?.rentAmount || (p as any).pricing?.rentAmount || 0), 0);
+    const props = user ? getLocalProperties(user.id, user.email) : [];
+    const totalCapacity = props.reduce((sum, p) => sum + (Number(p.totalRooms) || (p.rooms?.length || 0)), 0);
+    const availableSpaces = props.reduce((sum, p) => sum + (Number((p as any).availableRooms ?? p.totalRooms) || 0), 0);
 
     return {
       stats: {
+        totalHostels: props.length,
+        activeHostels: props.filter(p => p.verificationStatus === 'APPROVED').length,
+        pendingApproval: props.filter(p => p.verificationStatus === 'PENDING_REVIEW').length,
+        drafts: props.filter(p => p.verificationStatus === 'DRAFT').length,
         totalCapacity,
         availableSpaces,
         occupiedSpaces: Math.max(0, totalCapacity - availableSpaces),
@@ -1106,8 +1131,8 @@ function generateOfflineFallbackResponse(url?: string): any {
         confirmedBookings: 0,
         upcomingInspections: 0,
         pendingInspections: 0,
-        totalRevenue,
-        verificationStatus: (user as any)?.accountStatus === 'ACTIVE' ? 'APPROVED' : 'APPROVED',
+        totalRevenue: 0,
+        verificationStatus: (user as any)?.accountStatus === 'ACTIVE' ? 'APPROVED' : 'PENDING',
         unreadMessages: 0
       },
       properties: props,
@@ -2794,37 +2819,35 @@ export const api = {
       }
       const merged = Array.from(mergedMap.values());
 
-      // Filter by logged-in user
+      // Filter strictly by logged-in user (enforced on BOTH server and local records for non-admins)
       let filtered = [...merged];
       if (currentUser) {
         const cEmail = (currentUser.email || '').toLowerCase().trim();
         const cId = currentUser.id;
-        const isAgent = currentUser.role === 'PROVIDER' || currentUser.role === 'LANDLORD' || currentUser.role === 'AGENT';
+        const cRole = String(currentUser.role || '').toUpperCase();
+        const isAdmin = cRole === 'ADMIN' || cRole === 'SUPER_ADMIN' || cRole === 'OWNER';
+        const isAgent = cRole === 'PROVIDER' || cRole === 'LANDLORD' || cRole === 'AGENT';
+        const ownedPropIds = isAgent ? new Set(getLocalProperties(cId, cEmail).map(p => p.id)) : new Set<string>();
 
-        filtered = filtered.filter(i => {
-          // If this inspection came directly from the authenticated server query, it is already verified for this user
-          if (serverInspections.some(s => s.id === i.id)) {
-            return true;
-          }
-
-          // Local fallback verification
-          if (currentUser.role === 'STUDENT') {
-            const iEmail = (i.studentEmail || '').toLowerCase().trim();
-            const iStudentId = i.studentId;
-            if (iStudentId && iStudentId === cId) return true;
-            if (cEmail && iEmail && iEmail === cEmail) return true;
-            if (cEmail === 'student@hostelease.ng' && (iStudentId === 'usr-student-default' || iEmail === 'student@hostelease.ng')) return true;
+        if (!isAdmin) {
+          filtered = filtered.filter(i => {
+            if (cRole === 'STUDENT') {
+              const iEmail = (i.studentEmail || '').toLowerCase().trim();
+              const iStudentId = i.studentId;
+              if (iStudentId && iStudentId === cId) return true;
+              if (cEmail && iEmail && iEmail === cEmail) return true;
+              return false;
+            } else if (isAgent) {
+              const iProvEmail = (i.providerEmail || '').toLowerCase().trim();
+              const iProvId = i.providerId;
+              if (iProvId && iProvId === cId) return true;
+              if (cEmail && iProvEmail && iProvEmail === cEmail) return true;
+              if (i.propertyId && ownedPropIds.has(i.propertyId)) return true;
+              return false;
+            }
             return false;
-          } else if (isAgent) {
-            const iProvEmail = (i.providerEmail || '').toLowerCase().trim();
-            const iProvId = i.providerId;
-            if (iProvId && iProvId === cId) return true;
-            if (cEmail && iProvEmail && iProvEmail === cEmail) return true;
-            if (cEmail === 'landlord@hostelease.ng' && (iProvId === 'usr-provider-default' || iProvEmail === 'landlord@hostelease.ng')) return true;
-            return false;
-          }
-          return false;
-        });
+          });
+        }
       } else {
         filtered = [];
       }
@@ -3494,17 +3517,21 @@ export const api = {
         const res = await fetch(`${API_BASE}/provider/dashboard/stats`, {
           headers: { ...getAuthHeader() }
         });
-        if (res.ok) return await res.json();
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) return await res.json();
       } catch {}
 
       const user = getCurrentUser();
-      const props = getLocalProperties(user?.id, user?.email);
-      const totalCapacity = props.reduce((sum, p) => sum + (Number(p.totalRooms) || (p.rooms?.length || 1)), 0);
-      const availableSpaces = props.reduce((sum, p) => sum + (Number((p as any).availableRooms ?? p.totalRooms) || 1), 0);
-      const totalRevenue = props.reduce((sum, p) => sum + (p.priceSummary?.rentAmount || (p as any).pricing?.rentAmount || 0), 0);
+      const props = user ? getLocalProperties(user.id, user.email) : [];
+      const totalCapacity = props.reduce((sum, p) => sum + (Number(p.totalRooms) || (p.rooms?.length || 0)), 0);
+      const availableSpaces = props.reduce((sum, p) => sum + (Number((p as any).availableRooms ?? p.totalRooms) || 0), 0);
 
       return {
         stats: {
+          totalHostels: props.length,
+          activeHostels: props.filter(p => p.verificationStatus === 'APPROVED').length,
+          pendingApproval: props.filter(p => p.verificationStatus === 'PENDING_REVIEW').length,
+          drafts: props.filter(p => p.verificationStatus === 'DRAFT').length,
           totalCapacity,
           availableSpaces,
           occupiedSpaces: Math.max(0, totalCapacity - availableSpaces),
@@ -3513,8 +3540,8 @@ export const api = {
           confirmedBookings: 0,
           upcomingInspections: 0,
           pendingInspections: 0,
-          totalRevenue,
-          verificationStatus: (user as any)?.accountStatus === 'ACTIVE' ? 'APPROVED' : 'APPROVED',
+          totalRevenue: 0,
+          verificationStatus: (user as any)?.accountStatus === 'ACTIVE' ? 'APPROVED' : 'PENDING',
           unreadMessages: 0
         }
       };
@@ -3526,28 +3553,47 @@ export const api = {
         const res = await fetch(url, {
           headers: { ...getAuthHeader() }
         });
-        if (res.ok) return await res.json();
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) return await res.json();
       } catch {}
 
       const user = getCurrentUser();
-      const myProps = getLocalProperties(user?.id, user?.email);
-      const totalCapacity = myProps.reduce((sum, p) => sum + (Number(p.totalRooms) || (p.rooms?.length || 1)), 0);
-      const availableSpaces = myProps.reduce((sum, p) => sum + (Number((p as any).availableRooms ?? p.totalRooms) || 1), 0);
-      const totalRevenue = myProps.reduce((sum, p) => sum + (p.priceSummary?.rentAmount || (p as any).pricing?.rentAmount || 0), 0);
+      const allMyProps = user ? getLocalProperties(user.id, user.email) : [];
+      const myProps = (propertyId && propertyId !== 'all')
+        ? allMyProps.filter(p => p.id === propertyId)
+        : allMyProps;
+      const totalCapacity = myProps.reduce((sum, p) => sum + (Number(p.totalRooms) || (p.rooms?.length || 0)), 0);
+      const availableSpaces = myProps.reduce((sum, p) => sum + (Number((p as any).availableRooms ?? p.totalRooms) || 0), 0);
+
+      const [bkRes, inspRes, unreadRes] = await Promise.all([
+        api.bookings.getAll().catch(() => ({ bookings: [] })),
+        api.inspections.getAll().catch(() => ({ inspections: [] })),
+        api.messages.getUnreadCount().catch(() => ({ unreadCount: 0 }))
+      ]);
+
+      const scopedBookings = (bkRes.bookings || []).filter(b => !propertyId || propertyId === 'all' || b.propertyId === propertyId);
+      const scopedInspections = (inspRes.inspections || []).filter(i => !propertyId || propertyId === 'all' || i.propertyId === propertyId);
+      const totalRevenue = scopedBookings
+        .filter(b => (b.paymentStatus as any) === 'PAID')
+        .reduce((sum, b) => sum + (Number(b.totalCost) || 0), 0);
 
       return {
         stats: {
+          totalHostels: myProps.length,
+          activeHostels: myProps.filter(p => p.verificationStatus === 'APPROVED').length,
+          pendingApproval: myProps.filter(p => p.verificationStatus === 'PENDING_REVIEW').length,
+          drafts: myProps.filter(p => p.verificationStatus === 'DRAFT').length,
           totalCapacity,
           availableSpaces,
           occupiedSpaces: Math.max(0, totalCapacity - availableSpaces),
-          reservedSpaces: 0,
-          pendingBookings: 0,
-          confirmedBookings: 0,
-          upcomingInspections: 0,
-          pendingInspections: 0,
+          reservedSpaces: scopedBookings.filter(b => b.status === 'PENDING').length,
+          pendingBookings: scopedBookings.filter(b => b.status === 'PENDING').length,
+          confirmedBookings: scopedBookings.filter(b => b.status === 'CONFIRMED').length,
+          upcomingInspections: scopedInspections.filter(i => i.status === 'CONFIRMED').length,
+          pendingInspections: scopedInspections.filter(i => i.status === 'PENDING').length,
           totalRevenue,
-          verificationStatus: (user as any)?.accountStatus === 'ACTIVE' ? 'APPROVED' : 'APPROVED',
-          unreadMessages: 0
+          verificationStatus: (user as any)?.accountStatus === 'ACTIVE' ? 'APPROVED' : 'PENDING',
+          unreadMessages: unreadRes.unreadCount || 0
         },
         properties: myProps,
         actionRequired: [],
@@ -3918,12 +3964,11 @@ export const api = {
         const res = await fetch(`${API_BASE}/provider/properties/${id}/price-history`, {
           headers: { ...getAuthHeader() }
         });
-        if (res.ok) return await res.json();
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) return await res.json();
       } catch {}
       return {
-        priceHistory: [
-          { id: 'ph-1', previousRent: 180000, newRent: 220000, previousTotalMandatory: 215000, newTotalMandatory: 255000, createdAt: new Date(Date.now() - 2592000000).toISOString(), changeReason: 'Annual Market Adjustment' }
-        ]
+        priceHistory: []
       };
     },
 
@@ -4091,11 +4136,24 @@ export const api = {
         const res = await fetch(url, {
           headers: { ...getAuthHeader() }
         });
-        if (res.ok) return await res.json();
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) return await res.json();
       } catch {}
 
       return {
-        summary: { totalViews: 420, totalInquiries: 28, totalInspections: 14, totalBookings: 6, conversionRate: '14.2%' },
+        funnel: {
+          views: 0,
+          saves: 0,
+          inspections: 0,
+          bookingRequests: 0,
+          confirmedBookings: 0
+        },
+        reviews: {
+          averageRating: '0.0',
+          count: 0,
+          items: []
+        },
+        summary: { totalViews: 0, totalInquiries: 0, totalInspections: 0, totalBookings: 0, conversionRate: '0.0%' },
         trends: []
       };
     },
@@ -4180,12 +4238,11 @@ export const api = {
         const res = await fetch(`${API_BASE}/provider/audit-logs`, {
           headers: { ...getAuthHeader() }
         });
-        if (res.ok) return await res.json();
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) return await res.json();
       } catch {}
       return {
-        logs: [
-          { id: 'log-1', action: 'LISTING_UPDATED', entity_type: 'PROPERTY', created_at: new Date().toISOString() }
-        ]
+        logs: []
       };
     }
   },
@@ -5642,11 +5699,74 @@ export const api = {
     }
   },
 
-  // Maintenance & Issue Reporting
+  // Maintenance & Issue Reporting (Strict per-account ownership enforcement)
   maintenance: {
+    async getProperties(): Promise<{ properties?: any[]; bookedProperties?: any[]; allProperties?: any[] }> {
+      const currentUser = getCurrentUser();
+      if (!currentUser) return { properties: [], bookedProperties: [], allProperties: [] };
+      const res = await fetch(`${API_BASE}/maintenance/properties`, {
+        headers: getAuthHeader()
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        return await res.json();
+      }
+      const role = String(currentUser.role || '').toUpperCase();
+      if (role === 'PROVIDER' || role === 'AGENT' || role === 'LANDLORD') {
+        const owned = getLocalProperties(currentUser.id, currentUser.email);
+        return { properties: owned.map(p => ({ id: p.id, title: p.title, address: p.address || '' })) };
+      }
+      return { bookedProperties: [], allProperties: getLocalProperties('all') };
+    },
     async getTickets(): Promise<{ tickets: any[] }> {
+      const currentUser = getCurrentUser();
+      if (!currentUser) return { tickets: [] };
       const res = await fetch(`${API_BASE}/maintenance/tickets`, {
         headers: getAuthHeader()
+      });
+      const data = await handleResponse<{ tickets?: any[] }>(res);
+      const rawTickets = Array.isArray(data?.tickets) ? data.tickets : [];
+      const role = String(currentUser.role || '').toUpperCase();
+      if (role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'OWNER') {
+        return { tickets: rawTickets };
+      }
+      const cleanEmail = (currentUser.email || '').toLowerCase().trim();
+      const ownedPropIds = (role === 'PROVIDER' || role === 'AGENT' || role === 'LANDLORD')
+        ? new Set(getLocalProperties(currentUser.id, cleanEmail).map(p => p.id))
+        : new Set<string>();
+
+      const isolatedTickets = rawTickets.filter((t: any) => {
+        if (role === 'STUDENT') {
+          const sId = t.student_id || t.studentId || '';
+          const sEmail = String(t.student_email || t.studentEmail || '').toLowerCase().trim();
+          return Boolean((currentUser.id && sId === currentUser.id) || (cleanEmail && sEmail === cleanEmail));
+        }
+        if (role === 'PROVIDER' || role === 'AGENT' || role === 'LANDLORD') {
+          const pId = t.provider_id || t.providerId || '';
+          const pEmail = String(t.provider_email || t.providerEmail || '').toLowerCase().trim();
+          const propId = t.property_id || t.propertyId || '';
+          if (currentUser.id && pId === currentUser.id) return true;
+          if (cleanEmail && pEmail === cleanEmail) return true;
+          if (propId && ownedPropIds.has(propId)) return true;
+          return false;
+        }
+        return false;
+      });
+      return { tickets: isolatedTickets };
+    },
+    async createTicket(payload: {
+      propertyId: string;
+      roomNumber: string;
+      category: string;
+      customCategory?: string;
+      priority?: string;
+      description: string;
+      attachments?: string[];
+    }): Promise<{ success: boolean; ticket: any }> {
+      const res = await fetch(`${API_BASE}/maintenance/tickets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify(payload)
       });
       return handleResponse(res);
     },
@@ -5694,11 +5814,14 @@ export const api = {
         });
         if (res.ok) {
           const json = await handleResponse<{ message: string; video: any }>(res);
+          const currentUser = getCurrentUser();
           try {
             const list = safeStorage.getJSON<any[]>('hostel_ease_4k_videos', []);
             const filtered = list.filter(v => v.propertyId !== data.propertyId);
             filtered.unshift(json.video || {
               id: `vid-4k-${Date.now()}`,
+              agentId: currentUser?.id || '',
+              agent_id: currentUser?.id || '',
               propertyId: data.propertyId,
               videoUrl: data.videoUrl,
               thumbnailUrl: data.thumbnailUrl,
@@ -5719,9 +5842,12 @@ export const api = {
         console.warn('Network upload4K fallback to local storage:', e);
       }
 
-      // Offline / Cloudflare Pages static mock fallback
+      // Offline / static fallback (tagged with current agent's ID)
+      const currentUser = getCurrentUser();
       const localVideo = {
         id: `vid-4k-${Date.now()}`,
+        agentId: currentUser?.id || '',
+        agent_id: currentUser?.id || '',
         propertyId: data.propertyId,
         videoUrl: data.videoUrl,
         thumbnailUrl: data.thumbnailUrl,
@@ -5748,12 +5874,18 @@ export const api = {
     },
 
     async getMyVideos(): Promise<{ videos: any[]; counts: { total: number; pending: number; verified: number; rejected: number } }> {
+      const currentUser = getCurrentUser();
+      if (!currentUser) {
+        return { videos: [], counts: { total: 0, pending: 0, verified: 0, rejected: 0 } };
+      }
+
       let serverVideos: any[] = [];
       try {
         const res = await fetch(`${API_BASE}/provider/videos`, {
           headers: { ...getAuthHeader() }
         });
-        if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
           const json = await res.json();
           if (Array.isArray(json?.videos)) {
             serverVideos = json.videos;
@@ -5763,11 +5895,25 @@ export const api = {
         console.warn('Failed to fetch provider videos from backend:', e);
       }
 
-      const localVideos = safeStorage.getJSON<any[]>('hostel_ease_4k_videos', []);
-      const seenProps = new Set(serverVideos.map(v => v.propertyId || v.property_id));
-      const combined = [...serverVideos];
+      const role = String(currentUser.role || '').toUpperCase();
+      const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'OWNER';
+      const ownedPropIds = new Set(getLocalProperties(currentUser.id, currentUser.email).map(p => p.id));
+
+      const ownsVideo = (v: any): boolean => {
+        if (isAdmin) return true;
+        const vAgentId = v.agentId || v.agent_id || '';
+        const vPropId = v.propertyId || v.property_id || '';
+        if (currentUser.id && vAgentId && vAgentId === currentUser.id) return true;
+        if (vPropId && ownedPropIds.has(vPropId)) return true;
+        return false;
+      };
+
+      const filteredServer = serverVideos.filter(ownsVideo);
+      const localVideos = safeStorage.getJSON<any[]>('hostel_ease_4k_videos', []).filter(ownsVideo);
+      const seenProps = new Set(filteredServer.map(v => v.propertyId || v.property_id));
+      const combined = [...filteredServer];
       for (const lv of localVideos) {
-        if (!seenProps.has(lv.propertyId)) {
+        if (!seenProps.has(lv.propertyId || lv.property_id)) {
           combined.push(lv);
         }
       }
