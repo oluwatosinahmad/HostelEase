@@ -211,14 +211,24 @@ function isValidEmail(email: string): boolean {
   return trimmed.length >= 5 && trimmed.length <= 254 && EMAIL_REGEX.test(trimmed);
 }
 
-function sanitizeUserForClient(u: DurableUserRecord, stats?: { bookingsCount?: number; inspectionsCount?: number; hostelsCount?: number }) {
+function sanitizeUserForClient(
+  u: DurableUserRecord,
+  stats?: { bookingsCount?: number; inspectionsCount?: number; hostelsCount?: number },
+  options?: { compactAvatar?: boolean }
+) {
+  const rawAvatar = u.avatarUrl || '';
+  const safeAvatar =
+    options?.compactAvatar && rawAvatar.startsWith('data:') && rawAvatar.length > 4096
+      ? ''
+      : rawAvatar;
+
   return {
     id: u.id,
     fullName: u.fullName || 'Registered User',
     email: u.email,
     phone: u.phone || '',
     role: u.role,
-    avatarUrl: u.avatarUrl || '',
+    avatarUrl: safeAvatar,
     isActive: Boolean(u.isActive),
     accountStatus: u.accountStatus || (u.isActive ? 'ACTIVE' : 'SUSPENDED'),
     statusReason: u.statusReason || undefined,
@@ -940,7 +950,7 @@ export async function handleUserDirectoryRequest(
         const pageSlice = filtered.slice(start, start + limit);
 
         return jsonResponse({
-          users: pageSlice.map(u => sanitizeUserForClient(u, getSnapshotStatsForUser(u.id))),
+          users: pageSlice.map(u => sanitizeUserForClient(u, getSnapshotStatsForUser(u.id), { compactAvatar: true })),
           total,
           page,
           limit,

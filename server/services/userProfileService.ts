@@ -294,13 +294,16 @@ export function getSanitizedDirectoryUsers(options: DirectoryQueryOptions = {}) 
         ? 'VERIFIED'
         : (u.email_verified ? 'VERIFIED' : 'PENDING');
 
+    const rawAvatar = String(u.avatar_url || '');
+    const compactAvatar = rawAvatar.startsWith('data:') && rawAvatar.length > 4096 ? undefined : (rawAvatar || undefined);
+
     users.push({
       id: u.id,
       fullName: u.full_name || 'Registered User',
       email: u.email,
       phone: u.phone || '',
       role: canonicalRole,
-      avatarUrl: u.avatar_url || undefined,
+      avatarUrl: compactAvatar,
       isActive: Boolean(u.is_active),
       isVerified: verificationStatus === 'VERIFIED' || Boolean(u.email_verified),
       accountStatus: (u.account_status || (u.is_active ? 'ACTIVE' : 'SUSPENDED')).toUpperCase(),
