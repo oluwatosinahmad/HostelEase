@@ -13,37 +13,37 @@
 # Durable Authentication & Admin User Directory (Backed by Netlify Blobs — strong consistency)
 [[redirects]]
   from = "/api/auth/*"
-  to = "/.netlify/functions/user-directory"
+  to = "/.netlify/functions/user-directory/api/auth/:splat"
   status = 200
   force = true
 
 [[redirects]]
   from = "/api/student/profile"
-  to = "/.netlify/functions/user-directory"
+  to = "/.netlify/functions/user-directory/api/student/profile"
   status = 200
   force = true
 
 [[redirects]]
   from = "/api/admin/users"
-  to = "/.netlify/functions/user-directory"
+  to = "/.netlify/functions/user-directory/api/admin/users"
   status = 200
   force = true
 
 [[redirects]]
   from = "/api/admin/users/*"
-  to = "/.netlify/functions/user-directory"
+  to = "/.netlify/functions/user-directory/api/admin/users/:splat"
   status = 200
   force = true
 
 [[redirects]]
   from = "/api/admin/providers"
-  to = "/.netlify/functions/user-directory"
+  to = "/.netlify/functions/user-directory/api/admin/providers"
   status = 200
   force = true
 
 [[redirects]]
   from = "/api/admin/dashboard"
-  to = "/.netlify/functions/user-directory"
+  to = "/.netlify/functions/user-directory/api/admin/dashboard"
   status = 200
   force = true
 

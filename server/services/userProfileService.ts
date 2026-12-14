@@ -64,6 +64,9 @@ export function ensureUserProfile(
       return { created: false, profile: existing };
     }
 
+    const rawGender = details?.gender ? String(details.gender).trim().toUpperCase() : '';
+    const safeGender = ['MALE', 'FEMALE', 'OTHER'].includes(rawGender) ? rawGender : null;
+
     const profileId = `profile-${crypto.randomUUID()}`;
     const defaultUni = db.prepare('SELECT id FROM universities LIMIT 1').get() as any;
     db.prepare(`
@@ -76,7 +79,7 @@ export function ensureUserProfile(
       details?.matricNo?.trim() || null,
       details?.department?.trim() || null,
       details?.level?.trim() || null,
-      details?.gender?.trim() || 'ANY'
+      safeGender
     );
 
     const createdProfile = db.prepare('SELECT * FROM student_profiles WHERE id = ?').get(profileId);
