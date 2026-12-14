@@ -7,6 +7,7 @@ import { userDeletionService } from '../services/userDeletionService.js';
 import { notificationService } from '../services/notificationService.js';
 import { realtimeService } from '../services/realtimeService.js';
 import { testDataClearanceService, ClearanceScope } from '../services/testDataClearanceService.js';
+import { getSanitizedDirectoryUsers } from '../services/userProfileService.js';
 
 const router = Router();
 
@@ -130,61 +131,29 @@ router.get(
 router.get(
   '/users',
   authenticate,
+  requireRole('ADMIN'),
   requirePermission('users.view'),
   (req: AuthenticatedRequest, res: Response) => {
-    const { search, role, status } = req.query;
+    try {
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const role = typeof req.query.role === 'string' ? req.query.role : undefined;
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const page = req.query.page ? parseInt(String(req.query.page), 10) : 1;
+      const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : 1000;
 
-    let query = `
-      SELECT u.id, u.full_name, u.email, u.phone, u.role, u.is_active, u.account_status,
-             u.status_reason, u.created_at, u.updated_at,
-             (SELECT COUNT(*) FROM bookings WHERE student_id = u.id) as student_bookings_count,
-             (SELECT COUNT(*) FROM properties WHERE provider_id = u.id) as provider_hostels_count
-      FROM users u
-      WHERE 1=1
-    `;
-    const params: any[] = [];
-
-    if (role && role !== 'all') {
-      query += ' AND u.role = ?';
-      params.push(role);
+      const directory = getSanitizedDirectoryUsers({ search, role, status, page, limit });
+      return res.json(directory);
+    } catch (err: any) {
+      console.error('[ADMIN USERS DIRECTORY ERROR]', err);
+      return res.status(500).json({ error: 'Failed to retrieve user directory records' });
     }
-    if (status && status !== 'all') {
-      query += ' AND u.account_status = ?';
-      params.push(status);
-    }
-    if (search) {
-      query += ' AND (u.full_name LIKE ? OR u.email LIKE ? OR u.phone LIKE ? OR u.id LIKE ?)';
-      const s = `%${search}%`;
-      params.push(s, s, s, s);
-    }
-
-    const limit = parseInt(req.query.limit as string, 10) || 1000;
-    query += ` ORDER BY u.created_at DESC LIMIT ${limit}`;
-
-    const users = db.prepare(query).all(...params) as any[];
-
-    res.json({
-      users: users.map(u => ({
-        id: u.id,
-        fullName: u.full_name,
-        email: u.email,
-        phone: u.phone,
-        role: u.role,
-        isActive: Boolean(u.is_active),
-        accountStatus: u.account_status || (u.is_active ? 'ACTIVE' : 'SUSPENDED'),
-        statusReason: u.status_reason,
-        studentBookingsCount: u.student_bookings_count,
-        providerHostelsCount: u.provider_hostels_count,
-        createdAt: u.created_at
-      })),
-      total: users.length
-    });
   }
 );
 
 router.get(
   '/users/:id',
   authenticate,
+  requireRole('ADMIN'),
   requirePermission('users.view'),
   (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
@@ -324,24 +293,27 @@ router.delete(
 router.get(
   '/providers',
   authenticate,
+  requireRole('ADMIN'),
   requirePermission('providers.view'),
   (req: AuthenticatedRequest, res: Response) => {
     const { status, search } = req.query;
 
     let query = `
       SELECT u.id, u.full_name, u.email, u.phone, u.account_status, u.created_at,
-             pp.business_name, pp.provider_type, pp.management_type, pp.office_location,
-             pp.verification_status, pp.phone_verified, pp.admin_feedback, pp.verified_at,
+             COALESCE(pp.business_name, u.full_name || ' Accommodations') as business_name,
+             pp.provider_type, pp.management_type, pp.office_location,
+             COALESCE(pp.verification_status, 'PENDING') as verification_status,
+             pp.phone_verified, pp.admin_feedback, pp.verified_at,
              (SELECT COUNT(*) FROM properties WHERE provider_id = u.id) as properties_count,
              (SELECT COUNT(*) FROM bookings b JOIN properties p ON p.id = b.property_id WHERE p.provider_id = u.id) as total_bookings_count
       FROM users u
-      JOIN provider_profiles pp ON pp.user_id = u.id
-      WHERE u.role = 'PROVIDER'
+      LEFT JOIN provider_profiles pp ON pp.id = (SELECT id FROM provider_profiles WHERE user_id = u.id ORDER BY created_at ASC LIMIT 1)
+      WHERE UPPER(u.role) IN ('PROVIDER', 'AGENT', 'LANDLORD')
     `;
     const params: any[] = [];
 
     if (status && status !== 'all') {
-      query += ' AND pp.verification_status = ?';
+      query += " AND COALESCE(pp.verification_status, 'PENDING') = ?";
       params.push(status);
     }
     if (search) {

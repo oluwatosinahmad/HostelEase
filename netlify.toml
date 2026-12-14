@@ -6,7 +6,48 @@
 [build.environment]
   VITE_API_URL = "https://hostelease.oluwatosinahmad.workers.dev"
 
-# Proxy all /api/* requests to the production cloud engine
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# Durable Authentication & Admin User Directory (Backed by Netlify Blobs — strong consistency)
+[[redirects]]
+  from = "/api/auth/*"
+  to = "/.netlify/functions/user-directory"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/student/profile"
+  to = "/.netlify/functions/user-directory"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/users"
+  to = "/.netlify/functions/user-directory"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/users/*"
+  to = "/.netlify/functions/user-directory"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/providers"
+  to = "/.netlify/functions/user-directory"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/dashboard"
+  to = "/.netlify/functions/user-directory"
+  status = 200
+  force = true
+
+# Proxy all remaining /api/* requests to the production cloud engine
 [[redirects]]
   from = "/api/*"
   to = "https://hostelease.oluwatosinahmad.workers.dev/api/:splat"

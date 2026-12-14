@@ -93,6 +93,19 @@ export const API_BASE = RAW_API_URL
   ? `${RAW_API_URL}/api` 
   : (isNetlifyEnv ? DIRECT_CLOUD_API : '/api');
 
+// Durable Authentication & Admin User Directory API Base:
+// - On Netlify (https://hostele.netlify.app): same-origin '/api' backed by Netlify Functions + durable Netlify Blobs
+// - On Localhost: '/api' proxied to local Express server backed by SQLite (data/hostel_ease.db)
+export const USER_API_BASE = isNetlifyEnv ? '/api' : API_BASE;
+
+async function fetchUserDirectoryApi(endpointPath: string, options: RequestInit = {}): Promise<Response> {
+  const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  if (isNetlifyEnv) {
+    return await fetch(`${USER_API_BASE}${cleanPath}`, options);
+  }
+  return await fetchWithCloudFailover(cleanPath, options);
+}
+
 /**
  * Intelligent fetch wrapper with automatic failover to the direct Cloudflare Edge API.
  * If the primary relative endpoint (Netlify reverse proxy) fails due to connection reset,
@@ -1991,7 +2004,7 @@ export const api = {
   auth: {
     async register(data: any): Promise<{ message: string; token: string; user: any; welcomeNotification?: any }> {
       try {
-        const res = await fetchWithCloudFailover('/auth/register', {
+        const res = await fetchUserDirectoryApi('/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(data)
@@ -2005,20 +2018,24 @@ export const api = {
             setActiveAuthToken(json.token);
             const existing = getLocalRegisteredUsers();
             saveLocalRegisteredUsers([json.user, ...existing.filter(u => u.email?.toLowerCase() !== json.user.email?.toLowerCase())]);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('hostel_ease_user_registered', { detail: json.user }));
+            }
           }
           return json;
         }
 
-        // Real backend error responses (400, 401, 403, 409)
+        // Real backend error responses (400, 401, 403, 409, 503)
         const errData = await res.json().catch(() => ({}));
         const err: any = new Error(errData.message || errData.error || `Registration failed (HTTP ${res.status})`);
         err.code = errData.code || errData.error;
         err.status = res.status;
+        err.recoverable = errData.recoverable;
         err.verificationRequired = errData.verificationRequired;
         err.email = errData.email;
         throw err;
       } catch (err: any) {
-        if (err.status === 409 || err.code === 'EMAIL_ALREADY_REGISTERED' || err.status === 403 || err.code === 'PUBLIC_ADMIN_REGISTRATION_FORBIDDEN' || err.status === 400 || err.code === 'INVALID_EMAIL') {
+        if (err.status === 409 || err.code === 'EMAIL_ALREADY_REGISTERED' || err.status === 403 || err.code === 'PUBLIC_ADMIN_REGISTRATION_FORBIDDEN' || err.status === 400 || err.code === 'INVALID_EMAIL' || err.status === 503 || err.code === 'PROFILE_INITIALIZATION_FAILED') {
           throw err;
         }
 
@@ -2123,7 +2140,7 @@ export const api = {
       console.log(`[AUTH_REQUEST_SENT] POST ${API_BASE}/auth/login (identifier: ${identifier})`);
 
       try {
-        const res = await fetchWithCloudFailover('/auth/login', {
+        const res = await fetchUserDirectoryApi('/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -2243,7 +2260,7 @@ export const api = {
       };
 
       try {
-        const res = await fetch(`${API_BASE}/auth/me`, {
+        const res = await fetch(`${USER_API_BASE}/auth/me`, {
           headers: { ...getAuthHeader() }
         });
         if (res.ok) {
@@ -2310,7 +2327,7 @@ export const api = {
 
     async updateProfile(data: any): Promise<{ message: string; user: any }> {
       try {
-        const res = await fetch(`${API_BASE}/auth/profile`, {
+        const res = await fetch(`${USER_API_BASE}/auth/profile`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
           body: JSON.stringify(data)
@@ -4400,217 +4417,107 @@ export const api = {
   // Admin Control Center & Trust System API (Phase 10)
   admin: {
     async getDashboard(): Promise<AdminDashboardData> {
-      const res = await fetch(`${API_BASE}/admin/dashboard`, {
+      const res = await fetch(`${USER_API_BASE}/admin/dashboard`, {
         headers: { ...getAuthHeader() }
       });
       return handleResponse(res);
     },
 
     async getStats(): Promise<{ stats: any }> {
-      const res = await fetch(`${API_BASE}/admin/stats`, {
+      const res = await fetch(`${USER_API_BASE}/admin/stats`, {
         headers: { ...getAuthHeader() }
       });
       return handleResponse(res);
     },
 
-    async getUsers(search?: string, role?: string, status?: string): Promise<{ users: AdminUserItem[] }> {
+    async getUsers(
+      search?: string,
+      role?: string,
+      status?: string,
+      page?: number,
+      limit?: number
+    ): Promise<{
+      users: AdminUserItem[];
+      total?: number;
+      page?: number;
+      limit?: number;
+      totalPages?: number;
+      roleCounts?: { all: number; STUDENT: number; PROVIDER: number; ADMIN: number };
+    }> {
       const params = new URLSearchParams();
-      if (search) params.append('search', search);
+      if (search && search.trim()) params.append('search', search.trim());
       if (role && role !== 'all') params.append('role', role);
       if (status && status !== 'all') params.append('status', status);
+      if (page && page > 0) params.append('page', String(page));
+      if (limit && limit > 0) params.append('limit', String(limit));
+
+      const res = await fetch(`${USER_API_BASE}/admin/users?${params.toString()}`, {
+        headers: { ...getAuthHeader() },
+        cache: 'no-store'
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (res.status === 401 || res.status === 403) {
+        const errData = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+        const err: any = new Error(errData.error || errData.message || 'Access denied: Administrator privileges required.');
+        err.status = res.status;
+        throw err;
+      }
+
+      if (!res.ok || !contentType.includes('application/json')) {
+        const errData = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+        const err: any = new Error(errData.error || errData.message || `Failed to load User Directory (HTTP ${res.status}). Please retry.`);
+        err.status = res.status;
+        throw err;
+      }
+
+      const data = await res.json();
+      if (!data || !Array.isArray(data.users)) {
+        throw new Error('Invalid User Directory response received from server.');
+      }
 
       const deletedIds = getDeletedUserIds();
-      let serverUsers: AdminUserItem[] = [];
-      let isServerOnline = false;
-      try {
-        const res = await fetch(`${API_BASE}/admin/users?${params.toString()}`, {
-          headers: { ...getAuthHeader() }
-        });
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const data = await res.json();
-          if (data && Array.isArray(data.users)) {
-            serverUsers = data.users;
-            isServerOnline = true;
-          }
-        } else if (res.ok && !contentType.includes('application/json')) {
-          console.warn(`[getUsers] API returned non-JSON response (${contentType || 'empty'}). Serving from synchronized store.`);
-        }
-      } catch (err) {
-        console.warn('Backend getUsers offline, using registered & fallback store:', err);
+      const seenKeys = new Set<string>();
+      const users: AdminUserItem[] = [];
+      for (const u of data.users) {
+        const key = (u.email || u.id || '').toLowerCase().trim();
+        if (!key || seenKeys.has(key)) continue;
+        if (deletedIds.has(String(u.id || '').toLowerCase()) || deletedIds.has(key)) continue;
+        seenKeys.add(key);
+        users.push(u);
       }
 
-      let allUsers: AdminUserItem[] = [];
-
-      if (isServerOnline) {
-        // When online, the server is the single source of truth.
-        // Never resurrect deleted accounts with default mock users!
-        allUsers = serverUsers.filter(u => !deletedIds.has(u.id.toLowerCase()) && !deletedIds.has((u.email || '').toLowerCase().trim()));
-      } else {
-        // Merge with persistent local registered users so all newly created student & landlord accounts appear in offline mode!
-        const registeredUsers = getLocalRegisteredUsers();
-        const localBookings = getLocalBookings();
-        const localInspections = getLocalInspections();
-        const localProperties = getLocalProperties('all');
-
-        const convertedLocalUsers: AdminUserItem[] = registeredUsers.map(reg => {
-          const studentBookings = localBookings.filter(b => (b as any).userId === reg.id || (b as any).studentEmail?.toLowerCase() === reg.email?.toLowerCase()).length;
-          const studentInspections = localInspections.filter(i => (i as any).studentEmail?.toLowerCase() === reg.email?.toLowerCase()).length;
-          const providerHostels = localProperties.filter(p => (p as any).providerId === reg.id || (p as any).provider?.email?.toLowerCase() === reg.email?.toLowerCase()).length;
-          
-          return {
-            id: reg.id,
-            fullName: reg.fullName || reg.businessName || 'Registered User',
-            email: reg.email,
-            phone: reg.phone || '',
-            role: reg.role as any,
-            isActive: true,
-            accountStatus: 'ACTIVE',
-            createdAt: reg.createdAt || new Date().toISOString(),
-            studentBookingsCount: studentBookings,
-            studentInspectionsCount: studentInspections,
-            providerHostelsCount: providerHostels,
-            department: reg.studentDetails?.department,
-            matricNo: reg.studentDetails?.matricNo || reg.studentDetails?.matricNumber,
-            matricNumber: reg.studentDetails?.matricNo || reg.studentDetails?.matricNumber,
-            level: reg.studentDetails?.level,
-            businessName: reg.providerDetails?.businessName || reg.businessName,
-            avatarUrl: reg.avatarUrl || reg.studentDetails?.avatarUrl,
-            verificationStatus: reg.role === 'PROVIDER' ? 'VERIFIED' : undefined
-          };
-        });
-
-        // No hardcoded production users - only actual registered users
-        const defaultUsers: AdminUserItem[] = [];
-
-        const userMap = new Map<string, AdminUserItem>();
-        [...convertedLocalUsers, ...defaultUsers].forEach(u => {
-          const key = u.email ? u.email.toLowerCase() : u.id;
-          if (!userMap.has(key) && !deletedIds.has(u.id.toLowerCase()) && !deletedIds.has(key)) {
-            userMap.set(key, u);
-          }
-        });
-
-        allUsers = Array.from(userMap.values());
-      }
-
-      // Apply search, role, and status filters
-      if (role && role !== 'all') {
-        allUsers = allUsers.filter(u => u.role === role);
-      }
-      if (status && status !== 'all') {
-        allUsers = allUsers.filter(u => u.accountStatus === status);
-      }
-      if (search) {
-        const s = search.toLowerCase();
-        allUsers = allUsers.filter(u => 
-          (u.fullName && u.fullName.toLowerCase().includes(s)) || 
-          (u.email && u.email.toLowerCase().includes(s)) || 
-          (u.phone && u.phone.includes(s)) ||
-          (u.matricNo && u.matricNo.toLowerCase().includes(s)) ||
-          (u.businessName && u.businessName.toLowerCase().includes(s)) ||
-          (u.department && u.department.toLowerCase().includes(s))
-        );
-      }
-
-      return { users: allUsers };
+      return {
+        users,
+        total: typeof data.total === 'number' ? data.total : users.length,
+        page: typeof data.page === 'number' ? data.page : (page || 1),
+        limit: typeof data.limit === 'number' ? data.limit : (limit || 1000),
+        totalPages: typeof data.totalPages === 'number' ? data.totalPages : 1,
+        roleCounts: data.roleCounts
+      };
     },
 
     async getUser(id: string): Promise<{ user: any }> {
-      try {
-        const res = await fetch(`${API_BASE}/admin/users/${id}`, {
-          headers: { ...getAuthHeader() }
-        });
-        if (res.ok) return await res.json();
-      } catch {}
-
-      const all = (await this.getUsers()).users;
-      const found = all.find(u => u.id === id || u.email === id);
-      return { user: found || null };
+      const res = await fetch(`${USER_API_BASE}/admin/users/${encodeURIComponent(id)}`, {
+        headers: { ...getAuthHeader() }
+      });
+      return handleResponse(res);
     },
 
     async updateUserStatus(id: string, status: string, reason: string): Promise<{ message: string; accountStatus: string }> {
-      try {
-        const res = await fetch(`${API_BASE}/admin/users/${id}/status`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
-          body: JSON.stringify({ status, reason })
-        });
-        if (res.ok) return await res.json();
-      } catch {}
-
-      // Update in registered users if local
-      const registered = getLocalRegisteredUsers();
-      const updated = registered.map(r => r.id === id ? { ...r, accountStatus: status } : r);
-      saveLocalRegisteredUsers(updated);
-
-      return { message: `Account status updated to ${status}`, accountStatus: status };
+      const res = await fetch(`${USER_API_BASE}/admin/users/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ status, reason })
+      });
+      return handleResponse(res);
     },
 
     async getUserDeletionSummary(id: string): Promise<{ summary: UserDeletionSummary }> {
-      try {
-        const res = await fetch(`${API_BASE}/admin/users/${id}/deletion-summary`, {
-          headers: { ...getAuthHeader() }
-        });
-        if (res.ok) return await res.json();
-      } catch (err) {
-        console.warn('Backend getUserDeletionSummary offline, calculating from local store:', err);
-      }
-
-      // Offline / Local fallback:
-      const registered = getLocalRegisteredUsers();
-      const user = registered.find(u => u.id === id || u.email === id) || (await this.getUser(id)).user;
-      const role = (user?.role || 'STUDENT') as 'STUDENT' | 'PROVIDER' | 'ADMIN';
-      const localProps = getLocalProperties('all');
-      const userProps = localProps.filter(p => (p as any).providerId === id || (p as any).provider?.email?.toLowerCase() === user?.email?.toLowerCase());
-      
-      let roomsCount = 0;
-      let mediaCount = 0;
-      let imagesCount = 0;
-      let videosCount = 0;
-      userProps.forEach(p => {
-        roomsCount += p.rooms?.length || 1;
-        const media = p.media || [];
-        mediaCount += media.length;
-        imagesCount += media.filter(m => m.mediaType !== 'VIDEO' && m.category !== 'VIDEO_WALKTHROUGH').length;
-        videosCount += (p.has4KVideo || p.videoTourUrl || media.some(m => m.mediaType === 'VIDEO')) ? 1 : 0;
+      const res = await fetch(`${USER_API_BASE}/admin/users/${encodeURIComponent(id)}/deletion-summary`, {
+        headers: { ...getAuthHeader() }
       });
-
-      const localBookings = getLocalBookings();
-      const bookingsCount = localBookings.filter(b => 
-        (b as any).userId === id || 
-        (b as any).studentEmail?.toLowerCase() === user?.email?.toLowerCase() ||
-        (role === 'PROVIDER' && userProps.some(p => p.id === b.propertyId))
-      ).length;
-
-      const localInspections = getLocalInspections();
-      const inspectionsCount = localInspections.filter(i =>
-        (i as any).studentEmail?.toLowerCase() === user?.email?.toLowerCase() ||
-        (role === 'PROVIDER' && userProps.some(p => p.id === i.propertyId))
-      ).length;
-
-      return {
-        summary: {
-          userId: id,
-          fullName: user?.fullName || user?.businessName || 'User',
-          email: user?.email || '',
-          phone: user?.phone,
-          role,
-          accountStatus: user?.accountStatus || 'ACTIVE',
-          businessName: user?.businessName,
-          createdAt: user?.createdAt || new Date().toISOString(),
-          hostelsCount: role === 'PROVIDER' ? userProps.length : 0,
-          roomsCount: role === 'PROVIDER' ? roomsCount : 0,
-          mediaCount: role === 'PROVIDER' ? mediaCount : 0,
-          imagesCount: role === 'PROVIDER' ? imagesCount : 0,
-          videosCount: role === 'PROVIDER' ? videosCount : 0,
-          bookingsCount,
-          inspectionsCount,
-          conversationsCount: 1,
-          messagesCount: 3,
-          notificationsCount: 2
-        }
-      };
+      return handleResponse(res);
     },
 
     async deleteUser(id: string, reason?: string): Promise<UserDeletionResult> {
@@ -4622,53 +4529,21 @@ export const api = {
         if (found) targetUserEmail = found.email;
       } catch {}
 
-      try {
-        const res = await fetch(`${API_BASE}/admin/users/${id}`, {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
-          body: JSON.stringify({ reason })
-        });
-        if (res.ok) {
-          const result = await res.json();
-          addDeletedUserId(id, targetUserEmail);
-          this.cleanupLocalStoreForUser(id, targetUserEmail);
-          window.dispatchEvent(new CustomEvent('hostel_ease_user_deleted', { detail: { userId: id } }));
-          return result;
-        }
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || errorData.message || 'Failed to delete user');
-      } catch (err: any) {
-        // If it's a real HTTP error from server (e.g. 400 Admin cannot delete own account, 404, etc.)
-        // DO NOT silently swallow it and report fake success!
-        if (err.message && !err.message.includes('Failed to fetch') && !err.message.includes('NetworkError') && !err.message.includes('network error')) {
-          throw err;
-        }
-        console.warn('Backend deleteUser network unreachable, executing local fallback cleanup:', err);
+      const res = await fetch(`${USER_API_BASE}/admin/users/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ reason })
+      });
+      if (res.ok) {
+        const result = await res.json();
+        const resolvedEmail = result.deletedEmail || targetUserEmail;
+        addDeletedUserId(id, resolvedEmail);
+        this.cleanupLocalStoreForUser(id, resolvedEmail);
+        window.dispatchEvent(new CustomEvent('hostel_ease_user_deleted', { detail: { userId: id } }));
+        return result;
       }
-
-      // Offline fallback only when network completely unreachable:
-      const registered = getLocalRegisteredUsers();
-      const user = registered.find(u => u.id === id || u.email === id);
-      const role = user?.role || 'STUDENT';
-      const summary = (await this.getUserDeletionSummary(id)).summary;
-
-      addDeletedUserId(id, user?.email);
-      this.cleanupLocalStoreForUser(id, user?.email);
-      window.dispatchEvent(new CustomEvent('hostel_ease_user_deleted', { detail: { userId: id } }));
-
-      return {
-        success: true,
-        message: `Account and associated records permanently deleted for ${user?.fullName || 'User'}`,
-        deletedUserId: id,
-        deletedRole: role,
-        deletedFullName: user?.fullName || 'User',
-        deletedHostelsCount: summary.hostelsCount,
-        deletedMediaFilesCount: summary.mediaCount,
-        deletedBookingsCount: summary.bookingsCount,
-        deletedInspectionsCount: summary.inspectionsCount,
-        deletedConversationsCount: summary.conversationsCount,
-        deletedNotificationsCount: summary.notificationsCount
-      };
+      const errorData = await res.json().catch(() => ({}));
+      throw new Error(errorData.error || errorData.message || 'Failed to delete user');
     },
 
     cleanupLocalStoreForUser(id: string, email?: string) {
@@ -4728,7 +4603,7 @@ export const api = {
 
       let serverProviders: AdminProviderItem[] = [];
       try {
-        const res = await fetch(`${API_BASE}/admin/providers?${params.toString()}`, {
+        const res = await fetch(`${USER_API_BASE}/admin/providers?${params.toString()}`, {
           headers: { ...getAuthHeader() }
         });
         if (res.ok) {
@@ -6992,7 +6867,7 @@ Hello Agent, a student has booked your accommodation under our standard 5% commi
 
     async getProfile(): Promise<{ profile: any }> {
       try {
-        const res = await fetch(`${API_BASE}/student/profile`, {
+        const res = await fetch(`${USER_API_BASE}/student/profile`, {
           headers: { ...getAuthHeader() }
         });
         const contentType = res.headers.get('content-type') || '';
@@ -7014,7 +6889,7 @@ Hello Agent, a student has booked your accommodation under our standard 5% commi
       avatarUrl?: string;
     }): Promise<{ success: boolean; message: string; user: any }> {
       try {
-        const res = await fetch(`${API_BASE}/student/profile`, {
+        const res = await fetch(`${USER_API_BASE}/student/profile`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
           body: JSON.stringify(data)

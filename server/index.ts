@@ -46,6 +46,7 @@ import { sanitizeInputs } from './middleware/sanitize';
 import { authRateLimiter, paymentRateLimiter, bookingRateLimiter, generalApiRateLimiter } from './middleware/rateLimiter';
 import monitoringRoutes from './routes/monitoringRoutes';
 import { syncService } from './services/syncService';
+import { reconcileMissingProfiles } from './services/userProfileService';
 
 dotenv.config();
 
@@ -54,6 +55,12 @@ const __dirname = path.dirname(__filename);
 
 // Ensure migrations run automatically on startup
 runMigrations();
+
+// Non-destructively reconcile any users missing student_profiles or provider_profiles rows
+const reconciled = reconcileMissingProfiles();
+if (reconciled.studentsRepaired > 0 || reconciled.providersRepaired > 0) {
+  console.log(`🧩 Reconciled missing user profiles: ${reconciled.studentsRepaired} students, ${reconciled.providersRepaired} agents.`);
+}
 
 // Auto-seed initial catalog if database is fresh/empty AND not deliberately cleared
 try {

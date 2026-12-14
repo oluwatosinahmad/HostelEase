@@ -332,8 +332,17 @@ export default {
         }
 
         let role = (body.role || 'STUDENT').toUpperCase();
+        if (role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'OWNER') {
+          return jsonResponse({
+            error: 'PUBLIC_ADMIN_REGISTRATION_FORBIDDEN',
+            message: 'Admin accounts cannot be registered publicly.'
+          }, 403);
+        }
         if (role === 'AGENT' || role === 'LANDLORD') {
           role = 'PROVIDER';
+        }
+        if (role !== 'STUDENT' && role !== 'PROVIDER') {
+          return jsonResponse({ error: 'Role must be STUDENT or PROVIDER' }, 400);
         }
 
         const passwordHash = body.password ? bcrypt.hashSync(body.password, 8) : 'registered_session_active';
@@ -348,7 +357,8 @@ export default {
           status: 'ACTIVE',
           accountStatus: 'ACTIVE',
           isActive: true,
-          isVerified: true,
+          isVerified: role !== 'PROVIDER',
+          verificationStatus: role === 'PROVIDER' ? 'PENDING' : 'VERIFIED',
           emailVerified: 1,
           createdAt: new Date().toISOString(),
           updated_at: new Date().toISOString(),
@@ -367,12 +377,13 @@ export default {
           timestamp: Date.now()
         });
 
+        const { passwordHash: _redacted, ...safeNewUser } = newUser;
         const token = `token-${newUser.id}-${Date.now()}`;
         return jsonResponse({
           success: true,
           message: 'Account created successfully! Welcome to Hostel Ease.',
           token,
-          user: newUser
+          user: safeNewUser
         }, 201);
       } catch (err: any) {
         return jsonResponse({ error: err.message }, 500);
@@ -811,8 +822,16 @@ export default {
       });
     }
 
-    // 7. ADMIN USERS DIRECTORY & DASHBOARD
+    // 7. ADMIN USERS DIRECTORY & DASHBOARD (Strict Admin Authorization)
     if (pathname === '/api/admin/users' && request.method === 'GET') {
+      const authed = parseAuth(request);
+      if (!authed) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      if (String(authed.role || '').toUpperCase() !== 'ADMIN' && String(authed.role || '').toUpperCase() !== 'SUPER_ADMIN') {
+        return jsonResponse({ error: 'Access denied: Administrator privileges required.' }, 403);
+      }
+
       const search = (url.searchParams.get('search') || '').toLowerCase().trim();
       const roleFilter = url.searchParams.get('role');
       const statusFilter = url.searchParams.get('status');
@@ -820,10 +839,17 @@ export default {
       let filtered = [...edgeUsers];
 
       if (roleFilter && roleFilter !== 'all') {
-        filtered = filtered.filter(u => (u.role || '').toUpperCase() === roleFilter.toUpperCase());
+        const rf = roleFilter.toUpperCase();
+        filtered = filtered.filter(u => {
+          const ur = (u.role || '').toUpperCase();
+          if (rf === 'PROVIDER' || rf === 'AGENT' || rf === 'LANDLORD') {
+            return ur === 'PROVIDER' || ur === 'AGENT' || ur === 'LANDLORD';
+          }
+          return ur === rf;
+        });
       }
       if (statusFilter && statusFilter !== 'all') {
-        filtered = filtered.filter(u => (u.status || 'ACTIVE').toUpperCase() === statusFilter.toUpperCase());
+        filtered = filtered.filter(u => (u.status || u.accountStatus || 'ACTIVE').toUpperCase() === statusFilter.toUpperCase());
       }
       if (search) {
         filtered = filtered.filter(u => 
@@ -839,11 +865,14 @@ export default {
         email: u.email,
         phone: u.phone || '',
         role: u.role || 'STUDENT',
-        accountStatus: u.status || 'ACTIVE',
+        accountStatus: u.accountStatus || u.status || 'ACTIVE',
+        isActive: u.isActive !== false,
         isVerified: Boolean(u.isVerified || u.is_verified || u.role === 'ADMIN'),
-        department: u.department || 'General Studies',
-        level: u.level || '100L',
-        matricNo: u.matricNo || '',
+        verificationStatus: u.verificationStatus || (u.role === 'PROVIDER' ? 'PENDING' : 'VERIFIED'),
+        department: u.department || undefined,
+        level: u.level || undefined,
+        matricNo: u.matricNo || undefined,
+        businessName: u.businessName || u.providerDetails?.businessName || undefined,
         createdAt: u.createdAt || u.created_at || new Date().toISOString()
       }));
 
@@ -854,6 +883,13 @@ export default {
     }
 
     if (pathname === '/api/admin/dashboard' && request.method === 'GET') {
+      const authed = parseAuth(request);
+      if (!authed) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      if (String(authed.role || '').toUpperCase() !== 'ADMIN' && String(authed.role || '').toUpperCase() !== 'SUPER_ADMIN') {
+        return jsonResponse({ error: 'Access denied: Administrator privileges required.' }, 403);
+      }
       const totalStudents = edgeUsers.filter(u => (u.role || '').toUpperCase() === 'STUDENT').length;
       const totalProviders = edgeUsers.filter(u => ['LANDLORD', 'AGENT', 'PROVIDER'].includes((u.role || '').toUpperCase())).length;
       const totalHostels = edgeProperties.length;

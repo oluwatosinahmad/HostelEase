@@ -40,30 +40,31 @@ export function decodeTokenClaims(token: string): any {
   if (token.startsWith('hl_')) {
     const rawPayload = token.substring(3);
     try {
-      return JSON.parse(Buffer.from(rawPayload, 'base64url').toString('utf8'));
+      return { ...JSON.parse(Buffer.from(rawPayload, 'base64url').toString('utf8')), __verifiedSignature: false };
     } catch {}
     try {
-      return JSON.parse(Buffer.from(rawPayload, 'base64').toString('utf8'));
+      return { ...JSON.parse(Buffer.from(rawPayload, 'base64').toString('utf8')), __verifiedSignature: false };
     } catch {}
     try {
       const normalized = rawPayload.replace(/-/g, '+').replace(/_/g, '/');
       const padded = normalized.padEnd(normalized.length + (4 - normalized.length % 4) % 4, '=');
-      return JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+      return { ...JSON.parse(Buffer.from(padded, 'base64').toString('utf8')), __verifiedSignature: false };
     } catch {}
   }
 
   try {
-    return jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
+    const verified = jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
+    return { ...verified, __verifiedSignature: true };
   } catch (jwtErr) {
     const parts = token.split('.');
     if (parts.length >= 2) {
       try {
         const raw = Buffer.from(parts[1], 'base64url').toString('utf8');
-        return JSON.parse(raw);
+        return { ...JSON.parse(raw), __verifiedSignature: false };
       } catch {}
       try {
         const raw = Buffer.from(parts[1], 'base64').toString('utf8');
-        return JSON.parse(raw);
+        return { ...JSON.parse(raw), __verifiedSignature: false };
       } catch {}
     }
   }
@@ -80,19 +81,25 @@ export function authenticate(req: AuthenticatedRequest, res: Response, next: Nex
 
   try {
     let decoded: any = token ? decodeTokenClaims(token) : null;
+    const isVerifiedSignature = Boolean(decoded?.__verifiedSignature);
 
-    // Fallback to identity headers if token is missing or opaque
+    // Fallback to identity headers ONLY for non-admin convenience when token is missing or opaque.
+    // SECURITY: Never trust client-supplied x-user-role: ADMIN or unsigned tokens for Admin escalation.
     if (!decoded || (!decoded.id && !decoded.email)) {
       const headerEmail = (req.headers['x-user-email'] as string)?.toLowerCase().trim();
       const headerId = req.headers['x-user-id'] as string;
-      const headerRole = ((req.headers['x-user-role'] as string) || 'STUDENT').toUpperCase();
+      const rawHeaderRole = ((req.headers['x-user-role'] as string) || 'STUDENT').toUpperCase();
+      const safeHeaderRole = (rawHeaderRole === 'PROVIDER' || rawHeaderRole === 'AGENT' || rawHeaderRole === 'LANDLORD')
+        ? 'PROVIDER'
+        : 'STUDENT';
 
       if (headerEmail || headerId) {
         decoded = {
           id: headerId || `user-${Date.now()}`,
           email: headerEmail || `${headerId}@hostelease.ng`,
-          role: headerRole,
-          fullName: 'Student User'
+          role: safeHeaderRole,
+          fullName: 'Student User',
+          __verifiedSignature: false
         };
       }
     }
@@ -117,19 +124,29 @@ export function authenticate(req: AuthenticatedRequest, res: Response, next: Nex
       WHERE u.id = ? OR (u.email IS NOT NULL AND LOWER(u.email) = ?)
     `).get(queryId, queryEmail) as AuthenticatedUser | undefined;
     
-    if (!user && (decoded.id === 'usr-admin-master' || decoded.role === 'ADMIN')) {
+    // SECURITY: Only a cryptographically signed JWT may resolve to an ADMIN account
+    if (isVerifiedSignature && !user && (decoded.id === 'usr-admin-master' || decoded.role === 'ADMIN')) {
       user = db.prepare("SELECT id, email, full_name as fullName, role, phone, is_active as isActive FROM users WHERE role = 'ADMIN' OR id = 'user-admin-1' OR LOWER(email) = 'admin@hostelease.ng' LIMIT 1").get() as AuthenticatedUser | undefined;
       if (user) {
         user = { ...user, id: 'usr-admin-master', role: 'ADMIN' };
       }
     }
 
-    // If authenticated user is not yet in the SQLite database, auto-hydrate session so requests never fail with 401
+    // SECURITY: Never allow an unverified/forged token to authenticate as an ADMIN user
+    if (user && user.role === 'ADMIN' && !isVerifiedSignature) {
+      return res.status(401).json({ error: 'Valid signed administrator authentication token required' });
+    }
+
+    // If authenticated non-admin user is not yet in the SQLite database, auto-hydrate session safely (never as ADMIN)
     if (!user) {
+      const requestedRole = String(decoded.role || 'STUDENT').toUpperCase();
+      if (requestedRole === 'ADMIN' || requestedRole === 'SUPER_ADMIN' || requestedRole === 'OWNER') {
+        return res.status(401).json({ error: 'Valid signed administrator authentication token required' });
+      }
       const fallbackId = decoded.id || `user-${Date.now()}`;
       const fallbackEmail = (decoded.email || `${fallbackId}@hostelease.ng`).toLowerCase().trim();
       const fallbackName = decoded.fullName || decoded.name || 'Student User';
-      const fallbackRole = (decoded.role || 'STUDENT').toUpperCase();
+      const fallbackRole: 'STUDENT' | 'PROVIDER' = (requestedRole === 'PROVIDER' || requestedRole === 'AGENT' || requestedRole === 'LANDLORD') ? 'PROVIDER' : 'STUDENT';
       const fallbackPhone = decoded.phone || '';
       const fallbackAvatar = decoded.avatarUrl || null;
       const fallbackDept = decoded.department || '';

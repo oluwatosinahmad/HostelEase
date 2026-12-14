@@ -26,6 +26,7 @@
     "snapshot": "tsx scripts/export_snapshot.ts"
   },
   "dependencies": {
+    "@netlify/blobs": "^11.1.13",
     "@supabase/supabase-js": "^2.118.0",
     "@types/bcryptjs": "^2.4.6",
     "@types/better-sqlite3": "^9.6.0",

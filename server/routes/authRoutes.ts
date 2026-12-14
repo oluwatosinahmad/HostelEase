@@ -7,6 +7,7 @@ import { notificationService } from '../services/notificationService.js';
 import { syncService } from '../services/syncService';
 import { emailService } from '../services/emailService.js';
 import { supabaseServer, isServerSupabaseConfigured } from '../services/supabaseClient';
+import { ensureUserProfile, normalizeRegistrationRole } from '../services/userProfileService';
 
 const router = Router();
 
@@ -45,23 +46,26 @@ function hashOtp(code: string): string {
 // =============================================================================
 router.post('/register', async (req, res: Response) => {
   try {
-    const { email, password, fullName, phone, role, providerDetails } = req.body;
+    const { email, password, fullName, phone, role: rawRole, providerDetails, studentDetails } = req.body;
 
-    if (!email || !password || !fullName || !role) {
+    if (!email || !password || !fullName || !rawRole) {
       return res.status(400).json({ error: 'Email, password, full name, and role are required' });
     }
 
-    // Security Rule: Public Admin Registration is STRICTLY FORBIDDEN
-    if (role === 'ADMIN' || role === 'OWNER') {
+    // Normalize role (accepts STUDENT, PROVIDER, AGENT, LANDLORD) and strictly forbid public Admin registration
+    const normalizedRole = normalizeRegistrationRole(rawRole);
+    if (normalizedRole === 'FORBIDDEN_ADMIN') {
       return res.status(403).json({ 
         error: 'PUBLIC_ADMIN_REGISTRATION_FORBIDDEN',
         message: 'Admin accounts cannot be registered publicly. Only an authorized Super Admin can provision administrative accounts.' 
       });
     }
 
-    if (!['STUDENT', 'PROVIDER'].includes(role)) {
-      return res.status(400).json({ error: 'Role must be STUDENT or PROVIDER' });
+    if (normalizedRole === 'INVALID') {
+      return res.status(400).json({ error: 'Role must be STUDENT or PROVIDER (Agent)' });
     }
+
+    const role = normalizedRole;
 
     if (!isValidEmail(email)) {
       return res.status(400).json({ 
@@ -97,11 +101,12 @@ router.post('/register', async (req, res: Response) => {
     const avatarUrl = req.body.avatarUrl || req.body.avatar_url || null;
 
     let userRecord: any;
+    let createdProfile: any = null;
 
     db.transaction(() => {
       db.prepare(`
-        INSERT INTO users (id, email, password_hash, full_name, phone, role, avatar_url, is_active, email_verified, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), datetime('now'))
+        INSERT INTO users (id, email, password_hash, full_name, phone, role, avatar_url, account_status, is_active, email_verified, department, level, matric_no, gender, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, 1, ?, ?, ?, ?, datetime('now'), datetime('now'))
       `).run(
         userId,
         cleanEmail,
@@ -109,38 +114,46 @@ router.post('/register', async (req, res: Response) => {
         fullName.trim(),
         phone?.trim() || null,
         role,
-        avatarUrl
+        avatarUrl,
+        studentDetails?.department?.trim() || null,
+        studentDetails?.level?.trim() || null,
+        studentDetails?.matricNo?.trim() || studentDetails?.matricNumber?.trim() || null,
+        studentDetails?.gender?.trim() || 'ANY'
       );
 
-      if (role === 'STUDENT') {
-        const profileId = `profile-${crypto.randomUUID()}`;
-        const defaultUni = db.prepare('SELECT id FROM universities LIMIT 1').get() as any;
-        db.prepare(`
-          INSERT INTO student_profiles (id, user_id, university_id, created_at, updated_at)
-          VALUES (?, ?, ?, datetime('now'), datetime('now'))
-        `).run(profileId, userId, defaultUni?.id || 'uni-lautech-ogbomoso');
-      } else if (role === 'PROVIDER') {
-        const profileId = `profile-${crypto.randomUUID()}`;
-        const businessName = providerDetails?.businessName?.trim() || `${fullName.trim()} Properties`;
-        db.prepare(`
-          INSERT INTO provider_profiles (id, user_id, business_name, address, id_type, verification_status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, 'PENDING', datetime('now'), datetime('now'))
-        `).run(
-          profileId,
-          userId,
-          businessName,
-          providerDetails?.address?.trim() || null,
-          providerDetails?.idType || 'NIN'
-        );
+      const profileRes = ensureUserProfile(userId, role, {
+        fullName: fullName.trim(),
+        department: studentDetails?.department,
+        level: studentDetails?.level,
+        matricNo: studentDetails?.matricNo || studentDetails?.matricNumber,
+        gender: studentDetails?.gender,
+        businessName: providerDetails?.businessName,
+        address: providerDetails?.address,
+        idType: providerDetails?.idType
+      });
+      createdProfile = profileRes.profile;
+
+      if (!createdProfile) {
+        throw new Error('Failed to initialize user profile record');
       }
 
       userRecord = db.prepare(`
-        SELECT id, email, full_name as fullName, phone, role, avatar_url as avatarUrl, is_active as isActive, email_verified as emailVerified
+        SELECT id, email, full_name as fullName, phone, role, avatar_url as avatarUrl,
+               account_status as accountStatus, is_active as isActive, email_verified as emailVerified,
+               department, level, matric_no as matricNo, gender, created_at as createdAt
         FROM users WHERE id = ?
       `).get(userId) as any;
 
       if (userRecord) {
         userRecord.emailVerified = true;
+        userRecord.isActive = Boolean(userRecord.isActive);
+        userRecord.accountStatus = userRecord.accountStatus || 'ACTIVE';
+        userRecord.verificationStatus = role === 'PROVIDER'
+          ? (createdProfile?.verification_status || 'PENDING')
+          : 'VERIFIED';
+        if (role === 'PROVIDER') {
+          userRecord.businessName = createdProfile?.business_name || providerDetails?.businessName?.trim() || `${fullName.trim()} Accommodations`;
+        }
       }
     })();
 
@@ -470,12 +483,21 @@ router.post('/login', (req, res: Response) => {
     }
   }
 
-  // Fetch role-specific details
+  // Fetch or idempotently recover role-specific profile on login (never creates duplicate accounts)
   let profile = null;
-  if (user.role === 'STUDENT') {
-    profile = db.prepare('SELECT * FROM student_profiles WHERE user_id = ?').get(user.id);
-  } else if (user.role === 'PROVIDER') {
-    profile = db.prepare('SELECT * FROM provider_profiles WHERE user_id = ?').get(user.id);
+  if (user.role === 'STUDENT' || user.role === 'PROVIDER') {
+    try {
+      const ensured = ensureUserProfile(user.id, user.role, {
+        fullName: user.fullName,
+        department: user.department,
+        level: user.level,
+        matricNo: user.matricNo,
+        gender: user.gender
+      });
+      profile = ensured.profile;
+    } catch (e) {
+      console.warn('[AUTH_LOGIN] Profile reconciliation notice:', e);
+    }
   } else if (user.role === 'ADMIN' || user.role === 'OWNER') {
     profile = db.prepare('SELECT * FROM admin_profiles WHERE user_id = ?').get(user.id);
   }
@@ -586,6 +608,32 @@ router.get('/me', authenticate, (req: AuthenticatedRequest, res: Response) => {
       profile
     }
   });
+});
+
+// Idempotent Profile Recovery Endpoint (completes missing profile after partial failure without duplicating accounts)
+router.post('/reconcile-profile', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const { studentDetails, providerDetails } = req.body || {};
+    const ensured = ensureUserProfile(req.user.id, req.user.role, {
+      fullName: req.user.fullName,
+      department: studentDetails?.department || req.user.department,
+      level: studentDetails?.level || req.user.level,
+      matricNo: studentDetails?.matricNo || req.user.matricNo,
+      gender: studentDetails?.gender || req.user.gender,
+      businessName: providerDetails?.businessName,
+      address: providerDetails?.address,
+      idType: providerDetails?.idType
+    });
+    return res.json({
+      success: true,
+      reconciled: ensured.created,
+      profile: ensured.profile
+    });
+  } catch (err: any) {
+    console.error('Profile reconciliation error:', err);
+    return res.status(500).json({ error: 'Failed to reconcile user profile' });
+  }
 });
 
 // Update Profile

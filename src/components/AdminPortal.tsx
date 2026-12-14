@@ -180,9 +180,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
   // Tab Data Lists
   const [usersList, setUsersList] = useState<AdminUserItem[]>([]);
+  const [usersLoading, setUsersLoading] = useState<boolean>(false);
+  const [usersError, setUsersError] = useState<string | null>(null);
   const [userSearchQuery, setUserSearchQuery] = useState<string>('');
   const [userRoleFilter, setUserRoleFilter] = useState<string>('all');
   const [userStatusFilter, setUserStatusFilter] = useState<string>('all');
+  const [userPage, setUserPage] = useState<number>(1);
+  const USERS_PER_PAGE = 25;
+  const [userRoleCounts, setUserRoleCounts] = useState<{ all: number; STUDENT: number; PROVIDER: number; ADMIN: number }>({
+    all: 0,
+    STUDENT: 0,
+    PROVIDER: 0,
+    ADMIN: 0
+  });
   const [selectedUserForDetails, setSelectedUserForDetails] = useState<AdminUserItem | null>(null);
 
   const [providersList, setProvidersList] = useState<AdminProviderItem[]>([]);
@@ -293,6 +303,55 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     fetchAllAdminData();
   };
 
+  // Dedicated User Directory Loader (accurate loading, error + retry, and live counts)
+  const fetchUserDirectory = async (silent: boolean = false) => {
+    if (!silent) setUsersLoading(true);
+    setUsersError(null);
+    try {
+      const res = await api.admin.getUsers(undefined, userRoleFilter, userStatusFilter);
+      const users = Array.isArray(res?.users) ? res.users : [];
+      setUsersList(users);
+
+      if (res?.roleCounts) {
+        setUserRoleCounts(res.roleCounts);
+        setDashboardData(prev => ({
+          ...prev,
+          stats: {
+            ...prev.stats,
+            totalStudents: res.roleCounts!.STUDENT,
+            totalProviders: res.roleCounts!.PROVIDER
+          }
+        }));
+      } else if (userRoleFilter === 'all' && userStatusFilter === 'all') {
+        const studentCount = users.filter(u => (u.role || '').toUpperCase() === 'STUDENT').length;
+        const providerCount = users.filter(u => {
+          const r = (u.role || '').toUpperCase();
+          return r === 'LANDLORD' || r === 'AGENT' || r === 'PROVIDER';
+        }).length;
+        const adminCount = users.filter(u => (u.role || '').toUpperCase() === 'ADMIN').length;
+        setUserRoleCounts({
+          all: users.length,
+          STUDENT: studentCount,
+          PROVIDER: providerCount,
+          ADMIN: adminCount
+        });
+        setDashboardData(prev => ({
+          ...prev,
+          stats: {
+            ...prev.stats,
+            totalStudents: studentCount,
+            totalProviders: providerCount
+          }
+        }));
+      }
+    } catch (err: any) {
+      console.error('[AdminPortal] Failed to load User Directory:', err);
+      setUsersError(err?.message || 'Unable to load the User Directory right now. Please retry.');
+    } finally {
+      if (!silent) setUsersLoading(false);
+    }
+  };
+
   // Load Main Admin Data with Progressive Multi-Phase Streaming
   const fetchAllAdminData = async () => {
     // Only block screen if no dashboard data exists at all
@@ -323,25 +382,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
       // SECONDARY PHASE: Stream list tables progressively in background
       Promise.allSettled([
-        api.admin.getUsers(undefined, userRoleFilter, userStatusFilter).then(res => {
-          const users = res?.users || [];
-          setUsersList(users);
-          const studentCount = users.filter(u => (u.role || '').toUpperCase() === 'STUDENT').length;
-          const providerCount = users.filter(u => {
-            const r = (u.role || '').toUpperCase();
-            return r === 'LANDLORD' || r === 'AGENT' || r === 'PROVIDER';
-          }).length;
-          if (studentCount > 0 || providerCount > 0) {
-            setDashboardData(prev => ({
-              ...prev,
-              stats: {
-                ...prev.stats,
-                totalStudents: studentCount > 0 ? studentCount : prev.stats.totalStudents,
-                totalProviders: providerCount > 0 ? providerCount : prev.stats.totalProviders
-              }
-            }));
-          }
-        }),
+        fetchUserDirectory(),
         api.admin.getProviders(providerFilter).then(res => setProvidersList(res?.providers || [])),
         api.admin.getHostels(undefined, hostelFilter, hostelAreaFilter).then(res => setHostelsList(res?.hostels || [])),
         api.admin.getReports(reportStatusFilter).then(res => setReportsList(res?.reports || [])),
@@ -395,6 +436,32 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   useEffect(() => {
     fetchAllAdminData();
   }, [userRoleFilter, userStatusFilter, providerFilter, hostelFilter, hostelAreaFilter, reportStatusFilter, reviewStatusFilter, bookingStatusFilter, ticketStatusFilter]);
+
+  // Reset directory pagination whenever search or filters change
+  useEffect(() => {
+    setUserPage(1);
+  }, [userSearchQuery, userRoleFilter, userStatusFilter]);
+
+  // Revalidate User Directory whenever Admin switches to Users tab, regains window focus, or a user registers
+  useEffect(() => {
+    if (activeTab === 'users') {
+      fetchUserDirectory();
+    }
+    const handleFocus = () => {
+      if (activeTab === 'users' && document.visibilityState === 'visible') {
+        fetchUserDirectory(true);
+      }
+    };
+    const handleRegistered = () => {
+      fetchUserDirectory(true);
+    };
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('hostel_ease_user_registered', handleRegistered);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('hostel_ease_user_registered', handleRegistered);
+    };
+  }, [activeTab, userRoleFilter, userStatusFilter]);
 
   useEffect(() => {
     const handleAdminTab = (e: any) => {
@@ -1298,10 +1365,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     onChange={(e) => setUserRoleFilter(e.target.value)}
                     className="bg-slate-900 border border-slate-700 text-xs text-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 font-medium"
                   >
-                    <option value="all">All Roles ({usersList.length})</option>
-                    <option value="STUDENT">Students ({usersList.filter(u => u.role === 'STUDENT').length})</option>
-                    <option value="PROVIDER">Agents ({usersList.filter(u => u.role === 'PROVIDER').length})</option>
-                    <option value="ADMIN">Admins ({usersList.filter(u => u.role === 'ADMIN').length})</option>
+                    <option value="all">All Roles ({userRoleCounts.all || usersList.length})</option>
+                    <option value="STUDENT">Students ({userRoleCounts.STUDENT})</option>
+                    <option value="PROVIDER">Agents ({userRoleCounts.PROVIDER})</option>
+                    <option value="ADMIN">Admins ({userRoleCounts.ADMIN})</option>
                   </select>
 
                   <select
@@ -1316,6 +1383,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </select>
 
                   <button
+                    type="button"
+                    onClick={() => fetchUserDirectory()}
+                    disabled={usersLoading}
+                    className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    title="Refresh User Directory"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${usersLoading ? 'animate-spin' : ''}`} />
+                    <span>{usersLoading ? 'Refreshing...' : 'Refresh'}</span>
+                  </button>
+
+                  <button
                     onClick={() => openClearanceModal('users')}
                     className="flex items-center gap-1.5 bg-rose-950/60 hover:bg-rose-900 border border-rose-700/60 text-rose-300 text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
                     title="Permanently Clear Test Users (Strictly Preserves Admin)"
@@ -1326,64 +1404,123 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </div>
               </div>
 
+              {/* Error State with Working Retry */}
+              {usersError && (
+                <div className="bg-rose-950/50 border border-rose-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-xs font-bold text-rose-200">Unable to load User Directory</p>
+                      <p className="text-xs text-rose-300/90 mt-0.5">{usersError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => fetchUserDirectory()}
+                    className="px-3.5 py-2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-lg flex items-center gap-1.5 cursor-pointer self-start sm:self-center shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              )}
+
               {/* User Directory Table */}
+              {(() => {
+                const filtered = usersList.filter(u => {
+                  if (!userSearchQuery.trim()) return true;
+                  const q = userSearchQuery.toLowerCase();
+                  return (
+                    (u.fullName && u.fullName.toLowerCase().includes(q)) ||
+                    (u.email && u.email.toLowerCase().includes(q)) ||
+                    (u.phone && u.phone.toLowerCase().includes(q)) ||
+                    (u.matricNo && u.matricNo.toLowerCase().includes(q)) ||
+                    (u.businessName && u.businessName.toLowerCase().includes(q)) ||
+                    (u.department && u.department.toLowerCase().includes(q))
+                  );
+                });
+
+                const totalPages = Math.max(1, Math.ceil(filtered.length / USERS_PER_PAGE));
+                const safePage = Math.min(userPage, totalPages);
+                const startIdx = (safePage - 1) * USERS_PER_PAGE;
+                const pagedUsers = filtered.slice(startIdx, startIdx + USERS_PER_PAGE);
+
+                const formatRegisteredDate = (raw?: string) => {
+                  if (!raw) return 'Not recorded';
+                  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z';
+                  const dt = new Date(normalized);
+                  if (Number.isNaN(dt.getTime())) return raw;
+                  return dt.toLocaleDateString('en-NG', {
+                    year: 'numeric',
+                    month: 'short',
+                    day: 'numeric'
+                  });
+                };
+
+                return (
               <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-900/90 text-slate-400 uppercase text-[10px] tracking-wider border-b border-slate-800">
                       <tr>
                         <th className="p-3.5">User Identity</th>
-                        <th className="p-3.5">Role & Category</th>
-                        <th className="p-3.5">Academic / Business Details</th>
-                        <th className="p-3.5">Contact Details</th>
-                        <th className="p-3.5">Activity Stats</th>
-                        <th className="p-3.5">Account Status</th>
+                        <th className="p-3.5">Role</th>
+                        <th className="p-3.5">Profile Details</th>
+                        <th className="p-3.5">Contact & Registered</th>
+                        <th className="p-3.5">Activity</th>
+                        <th className="p-3.5">Status & Verification</th>
                         <th className="p-3.5 text-right">Admin Controls</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-900">
-                      {(() => {
-                        const filtered = usersList.filter(u => {
-                          if (!userSearchQuery.trim()) return true;
-                          const q = userSearchQuery.toLowerCase();
-                          return (
-                            (u.fullName && u.fullName.toLowerCase().includes(q)) ||
-                            (u.email && u.email.toLowerCase().includes(q)) ||
-                            (u.phone && u.phone.includes(q)) ||
-                            (u.matricNo && u.matricNo.toLowerCase().includes(q)) ||
-                            (u.businessName && u.businessName.toLowerCase().includes(q)) ||
-                            (u.department && u.department.toLowerCase().includes(q))
-                          );
-                        });
+                      {usersLoading && usersList.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="p-12 text-center text-slate-400">
+                            <RefreshCw className="w-7 h-7 mx-auto mb-2 text-emerald-400 animate-spin" />
+                            <p className="font-bold text-slate-200 text-sm">Loading User Directory...</p>
+                            <p className="text-xs text-slate-500 mt-1">Retrieving registered Student and Agent accounts from database.</p>
+                          </td>
+                        </tr>
+                      ) : filtered.length === 0 && !usersError ? (
+                        <tr>
+                          <td colSpan={7} className="p-12 text-center text-slate-500">
+                            <Users className="w-9 h-9 mx-auto mb-2 text-slate-600 opacity-60" />
+                            <p className="font-bold text-slate-300 text-sm">No user found</p>
+                            <p className="text-xs text-slate-500 mt-1">
+                              {userSearchQuery 
+                                ? `No matching account found for "${userSearchQuery}".` 
+                                : 'No accounts registered under the selected filters.'}
+                            </p>
+                          </td>
+                        </tr>
+                      ) : (
+                        pagedUsers.map((u) => {
+                          const initials = (u.fullName || u.email || 'U')
+                            .trim()
+                            .split(/\s+/)
+                            .slice(0, 2)
+                            .map(part => part[0]?.toUpperCase() || '')
+                            .join('') || 'U';
+                          const verificationLabel = u.verificationStatus
+                            ? String(u.verificationStatus).toUpperCase()
+                            : (u.role === 'PROVIDER' ? 'PENDING' : 'VERIFIED');
 
-                        if (filtered.length === 0) {
                           return (
-                            <tr>
-                              <td colSpan={7} className="p-12 text-center text-slate-500">
-                                <Users className="w-9 h-9 mx-auto mb-2 text-slate-600 opacity-60" />
-                                <p className="font-bold text-slate-300 text-sm">No user found</p>
-                                <p className="text-xs text-slate-500 mt-1">
-                                  {userSearchQuery 
-                                    ? `No matching account found for "${userSearchQuery}".` 
-                                    : 'No accounts registered under the selected filters.'}
-                                </p>
-                              </td>
-                            </tr>
-                          );
-                        }
-
-                        return filtered.map((u) => (
                           <tr key={u.id} className="hover:bg-slate-900/60 transition-colors">
                             {/* Identity */}
                             <td className="p-3.5">
                               <div className="flex items-center gap-2.5">
-                                <img
-                                  src={u.avatarUrl || (u.role === 'PROVIDER' 
-                                    ? 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100' 
-                                    : 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100')}
-                                  alt={u.fullName}
-                                  className="w-8 h-8 rounded-full object-cover border border-slate-700 flex-shrink-0"
-                                />
+                                {u.avatarUrl ? (
+                                  <img
+                                    src={getMediaUrl(u.avatarUrl)}
+                                    alt={u.fullName}
+                                    className="w-8 h-8 rounded-full object-cover border border-slate-700 flex-shrink-0"
+                                  />
+                                ) : (
+                                  <div className="w-8 h-8 rounded-full bg-slate-800 border border-slate-700 text-emerald-300 font-bold text-[11px] flex items-center justify-center flex-shrink-0">
+                                    {initials}
+                                  </div>
+                                )}
                                 <div>
                                   <p className="font-bold text-white leading-tight">{u.fullName}</p>
                                   <p className="text-[10px] text-slate-400">{u.email}</p>
@@ -1401,70 +1538,90 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                 {u.role === 'PROVIDER' ? (
                                   <span className="inline-flex items-center gap-1"><Building2 className="w-3 h-3 text-cyan-400" /> Agent</span>
                                 ) : u.role === 'ADMIN' ? (
-                                  <span className="inline-flex items-center gap-1"><ShieldCheck className="w-3 h-3 text-purple-400" /> Platform Owner</span>
+                                  <span className="inline-flex items-center gap-1"><ShieldCheck className="w-3 h-3 text-purple-400" /> Admin</span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1"><GraduationCap className="w-3 h-3 text-emerald-400" /> Student</span>
                                 )}
                               </span>
                             </td>
 
-                            {/* Academic / Business Details */}
+                            {/* Academic / Business Details (Real Data Only — No Fabricated Placeholders) */}
                             <td className="p-3.5">
                               {u.role === 'STUDENT' ? (
                                 <div className="space-y-0.5">
-                                  <p className="text-[11px] font-mono font-bold text-emerald-400">
-                                    Matric: {u.matricNo || u.matricNumber || '20/47CS/0118'}
+                                  <p className="text-[11px] font-mono font-semibold text-emerald-400">
+                                    {u.matricNo || u.matricNumber ? `Matric: ${u.matricNo || u.matricNumber}` : 'Matric: Not provided'}
                                   </p>
                                   <p className="text-[10px] text-slate-400">
-                                    {u.department || 'Computer Science'} • {u.level || '400L'}
+                                    {u.department || u.level
+                                      ? `${u.department || 'Department not set'}${u.level ? ` • ${u.level}` : ''}`
+                                      : 'Academic details not provided'}
                                   </p>
                                 </div>
                               ) : u.role === 'PROVIDER' ? (
                                 <div className="space-y-0.5">
                                   <p className="text-[11px] font-bold text-cyan-300">
-                                    {u.businessName || 'Adeleke Heritage Properties'}
+                                    {u.businessName || 'Business name not provided'}
                                   </p>
                                   <p className="text-[10px] text-slate-400">
-                                    Verified NIN/CAC Accommodation Operator
+                                    Hostel Agent Account
                                   </p>
                                 </div>
                               ) : (
-                                <p className="text-[10px] text-purple-300 font-bold">Executive Administrator</p>
+                                <p className="text-[10px] text-purple-300 font-bold">Platform Administrator</p>
                               )}
                             </td>
 
-                            {/* Contact Details */}
+                            {/* Contact Details & Registration Date */}
                             <td className="p-3.5 text-slate-300">
-                              <p className="font-mono text-xs">{u.phone || '+234 800 000 0000'}</p>
-                              <span className="text-[9px] text-emerald-400 font-semibold">Verified Channel</span>
+                              <p className="font-mono text-xs">{u.phone && u.phone.trim() ? u.phone : 'Not provided'}</p>
+                              <p className="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1">
+                                <Calendar className="w-3 h-3 text-slate-500" />
+                                <span>Joined {formatRegisteredDate(u.createdAt)}</span>
+                              </p>
                             </td>
 
-                            {/* Activity Stats */}
+                            {/* Activity Stats (True Counts — Never Fabricated) */}
                             <td className="p-3.5 text-[11px]">
                               {u.role === 'STUDENT' ? (
                                 <div className="space-y-0.5">
-                                  <span className="font-bold text-slate-200">{u.studentBookingsCount || 0} Bookings</span>
-                                  <span className="text-slate-500 block text-[10px]">{u.studentInspectionsCount || 0} Tour Requests</span>
+                                  <span className="font-bold text-slate-200">{u.studentBookingsCount ?? 0} Bookings</span>
+                                  <span className="text-slate-500 block text-[10px]">{u.studentInspectionsCount ?? 0} Tour Requests</span>
                                 </div>
                               ) : u.role === 'PROVIDER' ? (
                                 <div className="space-y-0.5">
-                                  <span className="font-bold text-cyan-300">{u.providerHostelsCount || 1} Hostels Listed</span>
-                                  <span className="text-slate-500 block text-[10px]">Active Escrow Tenant Move-Ins</span>
+                                  <span className="font-bold text-cyan-300">{u.providerHostelsCount ?? 0} Hostels Listed</span>
+                                  <span className="text-slate-500 block text-[10px]">Agent Inventory</span>
                                 </div>
                               ) : (
-                                <span className="text-slate-500 text-[10px]">Full Super Admin Root</span>
+                                <span className="text-slate-500 text-[10px]">System Oversight</span>
                               )}
                             </td>
 
-                            {/* Account Status */}
+                            {/* Account Status & Verification Status */}
                             <td className="p-3.5">
-                              <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                                u.accountStatus === 'ACTIVE' ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' :
-                                u.accountStatus === 'SUSPENDED' ? 'bg-rose-950 text-rose-400 border border-rose-800' :
-                                'bg-amber-950 text-amber-400 border border-amber-800'
-                              }`}>
-                                {u.accountStatus || 'ACTIVE'}
-                              </span>
+                              <div className="flex flex-col items-start gap-1">
+                                <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                                  u.accountStatus === 'ACTIVE' ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' :
+                                  u.accountStatus === 'SUSPENDED' ? 'bg-rose-950 text-rose-400 border border-rose-800' :
+                                  'bg-amber-950 text-amber-400 border border-amber-800'
+                                }`}>
+                                  {u.accountStatus || 'ACTIVE'}
+                                </span>
+                                <span className={`text-[9px] px-1.5 py-0.5 rounded font-semibold ${
+                                  verificationLabel === 'VERIFIED' || verificationLabel === 'APPROVED'
+                                    ? 'bg-sky-950/70 text-sky-300 border border-sky-800/70'
+                                    : verificationLabel === 'REJECTED'
+                                      ? 'bg-rose-950/70 text-rose-300 border border-rose-800/70'
+                                      : 'bg-amber-950/70 text-amber-300 border border-amber-800/70'
+                                }`}>
+                                  {verificationLabel === 'VERIFIED' || verificationLabel === 'APPROVED'
+                                    ? 'Verified'
+                                    : verificationLabel === 'REJECTED'
+                                      ? 'Verification Rejected'
+                                      : 'Verification Pending'}
+                                </span>
+                              </div>
                             </td>
 
                             {/* Admin Controls */}
@@ -1512,12 +1669,47 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               </div>
                             </td>
                           </tr>
-                        ));
-                      })()}
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>
+
+                {/* Pagination Bar */}
+                {filtered.length > 0 && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-3 bg-slate-900/70 border-t border-slate-800 text-xs text-slate-400">
+                    <span>
+                      Showing <strong className="text-slate-200">{startIdx + 1}–{Math.min(startIdx + USERS_PER_PAGE, filtered.length)}</strong> of <strong className="text-slate-200">{filtered.length}</strong> accounts
+                    </span>
+                    {totalPages > 1 && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={safePage <= 1}
+                          onClick={() => setUserPage(p => Math.max(1, p - 1))}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-semibold cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          Previous
+                        </button>
+                        <span className="text-slate-300 font-semibold">
+                          Page {safePage} of {totalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safePage >= totalPages}
+                          onClick={() => setUserPage(p => Math.min(totalPages, p + 1))}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-semibold cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+                );
+              })()}
             </div>
           )}
 
