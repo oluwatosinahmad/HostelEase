@@ -55,7 +55,10 @@ function classifyProviderError(rawMessage: string, statusCode?: number): {
     msg.includes('invalid api key') ||
     msg.includes('api key is invalid') ||
     msg.includes('unauthorized') ||
-    msg.includes('missing api key')
+    msg.includes('missing api key') ||
+    msg.includes('invalid login') ||
+    msg.includes('535') ||
+    msg.includes('authentication credentials invalid')
   ) {
     return {
       errorCode: 'EMAIL_PROVIDER_AUTH_FAILED',
