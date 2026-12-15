@@ -1,12 +1,22 @@
+import dotenv from 'dotenv';
 import nodemailer from 'nodemailer';
 import { Resend } from 'resend';
 
-interface SendEmailResult {
+dotenv.config();
+
+export type EmailErrorCode =
+  | 'EMAIL_PROVIDER_NOT_CONFIGURED'
+  | 'EMAIL_PROVIDER_AUTH_FAILED'
+  | 'EMAIL_SENDER_NOT_VERIFIED'
+  | 'EMAIL_DELIVERY_FAILED';
+
+export interface SendEmailResult {
   success: boolean;
   messageId?: string;
-  previewUrl?: string | false;
-  provider: 'RESEND_API' | 'BREVO_API' | 'RESEND_SMTP' | 'CUSTOM_SMTP' | 'DEVELOPMENT_FALLBACK';
+  provider: 'RESEND_API' | 'BREVO_API' | 'RESEND_SMTP' | 'CUSTOM_SMTP' | 'NONE';
+  errorCode?: EmailErrorCode;
   error?: string;
+  httpStatus?: number;
 }
 
 export interface EmailDeliveryConfigStatus {
@@ -19,18 +29,108 @@ export interface EmailDeliveryConfigStatus {
   notes: string[];
 }
 
+function isPlaceholderValue(val?: string | null): boolean {
+  if (!val) return true;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.includes('placeholder') ||
+    lower.includes('your_resend_api_key') ||
+    lower.includes('your_brevo_api_key') ||
+    lower.includes('demo_key') ||
+    lower === 'changeme'
+  );
+}
+
+function classifyProviderError(rawMessage: string, statusCode?: number): {
+  errorCode: EmailErrorCode;
+  userMessage: string;
+  httpStatus: number;
+} {
+  const msg = (rawMessage || '').toLowerCase();
+
+  if (
+    statusCode === 401 ||
+    msg.includes('invalid api key') ||
+    msg.includes('api key is invalid') ||
+    msg.includes('unauthorized') ||
+    msg.includes('missing api key')
+  ) {
+    return {
+      errorCode: 'EMAIL_PROVIDER_AUTH_FAILED',
+      userMessage: 'Email delivery failed due to invalid email provider credentials. Please verify RESEND_API_KEY.',
+      httpStatus: 502
+    };
+  }
+
+  if (
+    msg.includes('only send testing emails to your own email') ||
+    msg.includes('verify a domain') ||
+    msg.includes('domain is not verified') ||
+    msg.includes('not verified') ||
+    msg.includes('sender') ||
+    msg.includes('validation_error')
+  ) {
+    return {
+      errorCode: 'EMAIL_SENDER_NOT_VERIFIED',
+      userMessage:
+        'Email delivery was rejected because the sender email/domain is not verified with Resend. Verify your domain in Resend and set EMAIL_FROM to an address on that verified domain.',
+      httpStatus: 502
+    };
+  }
+
+  return {
+    errorCode: 'EMAIL_DELIVERY_FAILED',
+    userMessage: 'Unable to deliver the verification email right now. Please try again in a moment.',
+    httpStatus: 502
+  };
+}
+
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 class EmailService {
   private transporter: nodemailer.Transporter | null = null;
+  private cachedSmtpSig = '';
   private resendClient: Resend | null = null;
+  private cachedResendKey = '';
+
+  public resolveFromEmail(): string {
+    const candidates = [
+      process.env.EMAIL_FROM,
+      process.env.RESEND_FROM_EMAIL,
+      process.env.BREVO_FROM_EMAIL,
+      process.env.SMTP_FROM
+    ];
+    for (const candidate of candidates) {
+      if (candidate && candidate.trim() && !candidate.toLowerCase().includes('yourdomain.com')) {
+        return candidate.trim();
+      }
+    }
+    return 'Hostel Ease <onboarding@resend.dev>';
+  }
 
   /**
    * Diagnostic check of email service configuration (never exposes secrets)
    */
   public getConfigStatus(): EmailDeliveryConfigStatus {
-    const hasResend = Boolean(process.env.RESEND_API_KEY && !process.env.RESEND_API_KEY.includes('placeholder'));
-    const hasBrevo = Boolean(process.env.BREVO_API_KEY && !process.env.BREVO_API_KEY.includes('placeholder'));
-    const hasSmtp = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
-    const isResendSmtp = hasSmtp && (process.env.SMTP_HOST?.includes('resend.com') || process.env.SMTP_USER === 'resend');
+    const resendKey = (process.env.RESEND_API_KEY || '').trim();
+    const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+    const hasResend = !isPlaceholderValue(resendKey);
+    const hasBrevo = !isPlaceholderValue(brevoKey);
+    const hasSmtp = Boolean(
+      process.env.SMTP_HOST?.trim() &&
+      process.env.SMTP_USER?.trim() &&
+      !isPlaceholderValue(process.env.SMTP_PASS)
+    );
+    const isResendSmtp =
+      hasSmtp && (process.env.SMTP_HOST?.includes('resend.com') || process.env.SMTP_USER === 'resend');
 
     let activeProvider: EmailDeliveryConfigStatus['activeProvider'] = 'NONE';
     if (hasResend) activeProvider = 'RESEND_API';
@@ -38,24 +138,25 @@ class EmailService {
     else if (isResendSmtp) activeProvider = 'RESEND_SMTP';
     else if (hasSmtp) activeProvider = 'CUSTOM_SMTP';
 
-    const fromEmail =
-      process.env.RESEND_FROM_EMAIL ||
-      process.env.BREVO_FROM_EMAIL ||
-      process.env.SMTP_FROM ||
-      'Hostel Ease <onboarding@resend.dev>';
+    const fromEmail = this.resolveFromEmail();
     const notes: string[] = [];
 
     if (activeProvider === 'RESEND_API') {
-      notes.push('Direct Resend API is active. Real emails will be delivered via Resend.');
+      notes.push('Resend API is configured.');
+      if (fromEmail.toLowerCase().includes('onboarding@resend.dev')) {
+        notes.push(
+          'Sender is currently onboarding@resend.dev (Resend test mode only delivers to your own Resend account email). Set EMAIL_FROM to an address on a verified domain to email all users.'
+        );
+      }
     } else if (activeProvider === 'BREVO_API') {
-      notes.push('Direct Brevo API is active. Real emails will be delivered via Brevo.');
+      notes.push('Brevo transactional email API is configured.');
     } else if (activeProvider === 'RESEND_SMTP') {
-      notes.push('Resend SMTP is active (smtp.resend.com).');
+      notes.push('Resend SMTP is configured (smtp.resend.com).');
     } else if (activeProvider === 'CUSTOM_SMTP') {
-      notes.push(`Custom SMTP is active (${process.env.SMTP_HOST}).`);
+      notes.push(`Custom SMTP is configured (${process.env.SMTP_HOST}).`);
     } else {
-      notes.push('No real email credentials found in .env (missing RESEND_API_KEY, BREVO_API_KEY, or SMTP credentials).');
-      notes.push('To send real emails to inboxes, add RESEND_API_KEY or BREVO_API_KEY in .env.');
+      notes.push('No email provider credentials configured (RESEND_API_KEY is empty).');
+      notes.push('Set RESEND_API_KEY and EMAIL_FROM in .env (and Netlify Environment Variables) to deliver OTP emails.');
     }
 
     return {
@@ -70,26 +171,32 @@ class EmailService {
   }
 
   private getResendClient(): Resend | null {
-    const key = process.env.RESEND_API_KEY;
-    if (key && !key.includes('placeholder')) {
-      if (!this.resendClient) {
-        this.resendClient = new Resend(key);
-      }
-      return this.resendClient;
+    const key = (process.env.RESEND_API_KEY || '').trim();
+    if (isPlaceholderValue(key)) {
+      this.resendClient = null;
+      this.cachedResendKey = '';
+      return null;
     }
-    return null;
+    if (!this.resendClient || this.cachedResendKey !== key) {
+      this.resendClient = new Resend(key);
+      this.cachedResendKey = key;
+    }
+    return this.resendClient;
   }
 
   private async getSmtpTransporter(): Promise<nodemailer.Transporter | null> {
-    if (this.transporter) return this.transporter;
-
-    const host = process.env.SMTP_HOST;
-    const user = process.env.SMTP_USER;
-    const pass = process.env.SMTP_PASS;
+    const host = (process.env.SMTP_HOST || '').trim();
+    const user = (process.env.SMTP_USER || '').trim();
+    const pass = (process.env.SMTP_PASS || '').trim();
     const port = parseInt(process.env.SMTP_PORT || '587', 10);
     const secure = process.env.SMTP_SECURE === 'true' || port === 465;
 
-    if (host && user && pass) {
+    if (!host || !user || isPlaceholderValue(pass)) {
+      return null;
+    }
+
+    const sig = `${host}:${port}:${secure}:${user}:${pass.length}`;
+    if (!this.transporter || this.cachedSmtpSig !== sig) {
       this.transporter = nodemailer.createTransport({
         host,
         port,
@@ -99,10 +206,9 @@ class EmailService {
           rejectUnauthorized: process.env.NODE_ENV === 'production'
         }
       });
-      return this.transporter;
+      this.cachedSmtpSig = sig;
     }
-
-    return null;
+    return this.transporter;
   }
 
   private async sendViaBrevo(
@@ -112,10 +218,10 @@ class EmailService {
     html: string,
     text: string
   ): Promise<SendEmailResult | null> {
-    const apiKey = process.env.BREVO_API_KEY;
-    if (!apiKey || apiKey.includes('placeholder')) return null;
+    const apiKey = (process.env.BREVO_API_KEY || '').trim();
+    if (isPlaceholderValue(apiKey)) return null;
 
-    const rawFrom = process.env.BREVO_FROM_EMAIL || process.env.RESEND_FROM_EMAIL || 'no-reply@hostelease.ng';
+    const rawFrom = this.resolveFromEmail();
     const match = rawFrom.match(/^(.*?)<([^>]+)>$/);
     const senderName = match ? match[1].trim().replace(/^"|"$/g, '') || 'Hostel Ease' : 'Hostel Ease';
     const senderEmail = match ? match[2].trim() : rawFrom.trim();
@@ -137,13 +243,30 @@ class EmailService {
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`Brevo API error (${res.status}): ${errBody.slice(0, 200)}`);
+      const classified = classifyProviderError(errBody, res.status);
+      return {
+        success: false,
+        provider: 'BREVO_API',
+        errorCode: classified.errorCode,
+        error: classified.userMessage,
+        httpStatus: classified.httpStatus
+      };
     }
 
     const data = (await res.json().catch(() => ({}))) as any;
+    if (!data?.messageId) {
+      return {
+        success: false,
+        provider: 'BREVO_API',
+        errorCode: 'EMAIL_DELIVERY_FAILED',
+        error: 'Email provider did not return a delivery confirmation ID.',
+        httpStatus: 502
+      };
+    }
+
     return {
       success: true,
-      messageId: data?.messageId || `brevo-${Date.now()}`,
+      messageId: String(data.messageId),
       provider: 'BREVO_API'
     };
   }
@@ -154,14 +277,15 @@ class EmailService {
     subject: string,
     text: string,
     html: string,
-    devLabel: string,
-    devOtp?: string
+    emailType: string
   ): Promise<SendEmailResult> {
-    // 1. Resend API
+    let lastFailure: SendEmailResult | null = null;
+
+    // 1. Official Resend API (Primary)
     const resend = this.getResendClient();
     if (resend) {
       try {
-        const from = process.env.RESEND_FROM_EMAIL || 'Hostel Ease <onboarding@resend.dev>';
+        const from = this.resolveFromEmail();
         const { data, error } = await resend.emails.send({
           from,
           to: [toEmail],
@@ -169,38 +293,77 @@ class EmailService {
           text,
           html
         });
+
         if (error) {
-          throw new Error(`Resend API Error: ${error.message}`);
+          const classified = classifyProviderError(error.message || '', (error as any).statusCode);
+          console.error(
+            `[EmailService] Resend rejected ${emailType} (${classified.errorCode}): ${(error.message || 'Unknown error').slice(0, 180)}`
+          );
+          lastFailure = {
+            success: false,
+            provider: 'RESEND_API',
+            errorCode: classified.errorCode,
+            error: classified.userMessage,
+            httpStatus: classified.httpStatus
+          };
+        } else if (!data?.id) {
+          lastFailure = {
+            success: false,
+            provider: 'RESEND_API',
+            errorCode: 'EMAIL_DELIVERY_FAILED',
+            error: 'Resend did not return a message ID. Email delivery could not be confirmed.',
+            httpStatus: 502
+          };
+        } else {
+          console.log(`[EmailService] Resend accepted ${emailType} (messageId: ${data.id})`);
+          return {
+            success: true,
+            messageId: data.id,
+            provider: 'RESEND_API'
+          };
         }
-        console.log(`📬 [Resend] ${devLabel} delivered to ${toEmail} (ID: ${data?.id})`);
-        return {
-          success: true,
-          messageId: data?.id,
-          provider: 'RESEND_API'
-        };
       } catch (err: any) {
-        console.error(`❌ [EmailService] Resend API failed for ${toEmail}:`, err?.message || 'Unknown error');
+        const classified = classifyProviderError(err?.message || '');
+        console.error(`[EmailService] Resend request failed for ${emailType}:`, (err?.message || 'Unknown error').slice(0, 180));
+        lastFailure = {
+          success: false,
+          provider: 'RESEND_API',
+          errorCode: classified.errorCode,
+          error: classified.userMessage,
+          httpStatus: classified.httpStatus
+        };
       }
     }
 
-    // 2. Brevo API
-    if (process.env.BREVO_API_KEY && !process.env.BREVO_API_KEY.includes('placeholder')) {
+    // 2. Brevo API (Secondary if configured)
+    if (!isPlaceholderValue(process.env.BREVO_API_KEY)) {
       try {
         const brevoRes = await this.sendViaBrevo(toEmail, toName, subject, html, text);
-        if (brevoRes) {
-          console.log(`📬 [Brevo] ${devLabel} delivered to ${toEmail} (ID: ${brevoRes.messageId})`);
+        if (brevoRes?.success) {
+          console.log(`[EmailService] Brevo accepted ${emailType} (messageId: ${brevoRes.messageId})`);
           return brevoRes;
         }
+        if (brevoRes) {
+          lastFailure = brevoRes;
+        }
       } catch (err: any) {
-        console.error(`❌ [EmailService] Brevo API failed for ${toEmail}:`, err?.message || 'Unknown error');
+        const classified = classifyProviderError(err?.message || '');
+        console.error(`[EmailService] Brevo request failed for ${emailType}:`, (err?.message || 'Unknown error').slice(0, 180));
+        lastFailure = {
+          success: false,
+          provider: 'BREVO_API',
+          errorCode: classified.errorCode,
+          error: classified.userMessage,
+          httpStatus: classified.httpStatus
+        };
       }
     }
 
-    // 3. SMTP (Resend SMTP or custom SMTP)
+    // 3. SMTP (Fallback if explicitly configured)
     const transporter = await this.getSmtpTransporter();
     if (transporter) {
       try {
-        const from = process.env.SMTP_FROM || process.env.RESEND_FROM_EMAIL || '"Hostel Ease" <no-reply@hostelease.ng>';
+        const from = this.resolveFromEmail();
         const info = await transporter.sendMail({
           from,
           to: toEmail,
@@ -208,30 +371,39 @@ class EmailService {
           text,
           html
         });
-        console.log(`📬 [SMTP] ${devLabel} delivered to ${toEmail} (ID: ${info.messageId})`);
+        const provider = process.env.SMTP_HOST?.includes('resend.com') ? 'RESEND_SMTP' : 'CUSTOM_SMTP';
+        console.log(`[EmailService] SMTP accepted ${emailType} (messageId: ${info.messageId})`);
         return {
           success: true,
           messageId: info.messageId,
-          provider: process.env.SMTP_HOST?.includes('resend.com') ? 'RESEND_SMTP' : 'CUSTOM_SMTP'
+          provider
         };
       } catch (err: any) {
-        console.error(`❌ [EmailService] SMTP delivery failed for ${toEmail}:`, err?.message || 'Unknown error');
-        throw new Error(`Email delivery failed: ${err?.message || 'SMTP error'}`);
+        const classified = classifyProviderError(err?.message || '');
+        console.error(`[EmailService] SMTP failed for ${emailType}:`, (err?.message || 'Unknown error').slice(0, 180));
+        lastFailure = {
+          success: false,
+          provider: process.env.SMTP_HOST?.includes('resend.com') ? 'RESEND_SMTP' : 'CUSTOM_SMTP',
+          errorCode: classified.errorCode,
+          error: classified.userMessage,
+          httpStatus: classified.httpStatus
+        };
       }
     }
 
-    // 4. Local development fallback ONLY (never print OTP codes in production logs)
-    if (process.env.NODE_ENV !== 'production') {
-      console.warn(`⚠️ [EmailService] No RESEND_API_KEY/BREVO_API_KEY/SMTP configured in .env.`);
-      console.log(`📬 [DEV EMAIL] ${devLabel} for ${toEmail}${devOtp ? ` | OTP: ${devOtp}` : ''}`);
-    } else {
-      console.error(`❌ [EmailService] Email provider not configured in production for ${devLabel}.`);
+    // 4. NEVER report fake success and NEVER log OTP codes or secrets
+    if (lastFailure) {
+      return lastFailure;
     }
 
+    console.error(`[EmailService] Cannot send ${emailType}: no email provider configured (set RESEND_API_KEY and EMAIL_FROM).`);
     return {
-      success: true,
-      messageId: `dev-${Date.now()}`,
-      provider: 'DEVELOPMENT_FALLBACK'
+      success: false,
+      provider: 'NONE',
+      errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+      error:
+        'Email delivery service is not configured yet. Please set RESEND_API_KEY and EMAIL_FROM on the server before requesting verification codes.',
+      httpStatus: 503
     };
   }
 
@@ -241,6 +413,7 @@ class EmailService {
   async sendVerificationOTP(email: string, otp: string, fullName: string): Promise<SendEmailResult> {
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = fullName.trim() || 'Student / Agent';
+    const safeName = escapeHtml(cleanName);
 
     const subject = `${otp} is your Hostel Ease verification code`;
     const text = `Hello ${cleanName},\n\nYour Hostel Ease email verification code is: ${otp}\n\nThis 6-digit code expires in 5 minutes and can only be used once.\nDo not share this code with anyone.\n\nHostel Ease • LAUTECH, Ogbomoso`;
@@ -269,7 +442,7 @@ class EmailService {
             <span class="badge">Hostel Ease • LAUTECH Ogbomoso</span>
           </div>
           <h1>Verify Your Email Address</h1>
-          <p>Hello <strong>${cleanName}</strong>,</p>
+          <p>Hello <strong>${safeName}</strong>,</p>
           <p>Thank you for signing up on Hostel Ease — the trusted student accommodation platform for LAUTECH, Ogbomoso.</p>
           <p>Enter the 6-digit verification code below to confirm your email and activate your account:</p>
           
@@ -281,7 +454,7 @@ class EmailService {
           <p style="font-size: 12px; color: #64748b;">If you did not initiate this registration, you can safely ignore this email.</p>
           
           <div class="footer">
-            Hostel Ease Platform • Under G, Stadium, Adenike, General, & Ogbomoso Campus Areas<br/>
+            Hostel Ease Platform • Under G, Stadium, Adenike, General, &amp; Ogbomoso Campus Areas<br/>
             © ${new Date().getFullYear()} Hostel Ease. All rights reserved.
           </div>
         </div>
@@ -289,15 +462,16 @@ class EmailService {
       </html>
     `;
 
-    return this.dispatchEmail(cleanEmail, cleanName, subject, text, html, 'Verification OTP', otp);
+    return this.dispatchEmail(cleanEmail, cleanName, subject, text, html, 'Verification OTP');
   }
 
   /**
    * Send 6-digit Password Recovery OTP to registered user (expires in 5 minutes)
    */
-  async sendPasswordResetEmail(email: string, resetToken: string, fullName: string, resetCode?: string): Promise<SendEmailResult> {
+  async sendPasswordResetEmail(email: string, _resetToken: string, fullName: string, resetCode?: string): Promise<SendEmailResult> {
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = fullName.trim() || 'User';
+    const safeName = escapeHtml(cleanName);
     const otpCode = resetCode || '';
 
     const subject = otpCode
@@ -329,8 +503,8 @@ class EmailService {
             <span class="badge">Password Recovery • Hostel Ease</span>
           </div>
           <h1>Reset Your Password</h1>
-          <p>Hello <strong>${cleanName}</strong>,</p>
-          <p>We received a request to reset the password for your Hostel Ease account (<strong>${cleanEmail}</strong>).</p>
+          <p>Hello <strong>${safeName}</strong>,</p>
+          <p>We received a request to reset the password for your Hostel Ease account (<strong>${escapeHtml(cleanEmail)}</strong>).</p>
           <p>Enter the 6-digit verification code below on the Hostel Ease password recovery screen:</p>
           
           <div class="otp-box">
@@ -349,9 +523,8 @@ class EmailService {
       </html>
     `;
 
-    return this.dispatchEmail(cleanEmail, cleanName, subject, text, html, 'Password Reset OTP', otpCode);
+    return this.dispatchEmail(cleanEmail, cleanName, subject, text, html, 'Password Reset OTP');
   }
 }
 
 export const emailService = new EmailService();
-export default emailService;

@@ -64,7 +64,14 @@ export type OtpEmailDispatcher = (payload: {
   subject: string;
   html: string;
   text: string;
-}) => Promise<{ success: boolean; provider: string; error?: string }>;
+}) => Promise<{
+  success: boolean;
+  provider: string;
+  messageId?: string;
+  errorCode?: string;
+  error?: string;
+  httpStatus?: number;
+}>;
 
 function hashOtp(value: string): string {
   return crypto.createHash('sha256').update(String(value).trim()).digest('hex');
@@ -124,6 +131,101 @@ function buildOtpEmailTemplate(
   return { subject, html, text };
 }
 
+function isPlaceholderKey(val?: string | null): boolean {
+  if (!val) return true;
+  const t = val.trim();
+  if (!t) return true;
+  const lower = t.toLowerCase();
+  return (
+    lower.includes('placeholder') ||
+    lower.includes('your_resend_api_key') ||
+    lower.includes('your_brevo_api_key') ||
+    lower.includes('demo_key') ||
+    lower === 'changeme'
+  );
+}
+
+function resolveNetlifyFromEmail(): string {
+  const candidates = [
+    process.env.EMAIL_FROM,
+    process.env.RESEND_FROM_EMAIL,
+    process.env.BREVO_FROM_EMAIL,
+    process.env.SMTP_FROM
+  ];
+  for (const c of candidates) {
+    if (c && c.trim() && !c.toLowerCase().includes('yourdomain.com')) {
+      return c.trim();
+    }
+  }
+  return 'Hostel Ease <onboarding@resend.dev>';
+}
+
+function classifyNetlifyEmailError(raw: string, status?: number): {
+  errorCode: string;
+  userMessage: string;
+  httpStatus: number;
+} {
+  const msg = (raw || '').toLowerCase();
+  if (status === 401 || msg.includes('invalid api key') || msg.includes('unauthorized')) {
+    return {
+      errorCode: 'EMAIL_PROVIDER_AUTH_FAILED',
+      userMessage: 'Email delivery failed due to invalid email provider credentials. Please verify RESEND_API_KEY.',
+      httpStatus: 502
+    };
+  }
+  if (
+    msg.includes('only send testing emails to your own email') ||
+    msg.includes('verify a domain') ||
+    msg.includes('domain is not verified') ||
+    msg.includes('not verified') ||
+    msg.includes('sender') ||
+    msg.includes('validation_error')
+  ) {
+    return {
+      errorCode: 'EMAIL_SENDER_NOT_VERIFIED',
+      userMessage:
+        'Email delivery was rejected because the sender email/domain is not verified with Resend. Verify your domain in Resend and set EMAIL_FROM to an address on that verified domain.',
+      httpStatus: 502
+    };
+  }
+  return {
+    errorCode: 'EMAIL_DELIVERY_FAILED',
+    userMessage: 'Unable to deliver the verification email right now. Please try again in a moment.',
+    httpStatus: 502
+  };
+}
+
+function getNetlifyEmailConfigStatus() {
+  const hasResend = !isPlaceholderKey(process.env.RESEND_API_KEY);
+  const hasBrevo = !isPlaceholderKey(process.env.BREVO_API_KEY);
+  const fromEmail = resolveNetlifyFromEmail();
+  const activeProvider = hasResend ? 'RESEND_API' : hasBrevo ? 'BREVO_API' : 'NONE';
+  const notes: string[] = [];
+
+  if (activeProvider === 'RESEND_API') {
+    notes.push('Resend API is configured on Netlify.');
+    if (fromEmail.toLowerCase().includes('onboarding@resend.dev')) {
+      notes.push(
+        'Sender is onboarding@resend.dev (Resend test mode only delivers to your Resend account email). Set EMAIL_FROM to a verified domain address to email all users.'
+      );
+    }
+  } else if (activeProvider === 'BREVO_API') {
+    notes.push('Brevo API is configured on Netlify.');
+  } else {
+    notes.push('No email provider credentials configured on Netlify (missing RESEND_API_KEY).');
+    notes.push('Add RESEND_API_KEY and EMAIL_FROM under Netlify Site configuration -> Environment variables, then redeploy.');
+  }
+
+  return {
+    isConfigured: activeProvider !== 'NONE',
+    activeProvider,
+    fromEmail,
+    hasResendApiKey: hasResend,
+    hasBrevoApiKey: hasBrevo,
+    notes
+  };
+}
+
 async function defaultDispatchOtpEmail(payload: {
   type: 'VERIFY_EMAIL' | 'PASSWORD_RESET';
   to: string;
@@ -132,11 +234,26 @@ async function defaultDispatchOtpEmail(payload: {
   subject: string;
   html: string;
   text: string;
-}): Promise<{ success: boolean; provider: string; error?: string }> {
-  const resendKey = process.env.RESEND_API_KEY;
-  if (resendKey && resendKey.startsWith('re_') && !resendKey.includes('demo_key')) {
+}): Promise<{
+  success: boolean;
+  provider: string;
+  messageId?: string;
+  errorCode?: string;
+  error?: string;
+  httpStatus?: number;
+}> {
+  let lastFailure: {
+    success: false;
+    provider: string;
+    errorCode: string;
+    error: string;
+    httpStatus: number;
+  } | null = null;
+
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  if (!isPlaceholderKey(resendKey)) {
     try {
-      const from = process.env.RESEND_FROM_EMAIL || 'Hostel Ease <onboarding@resend.dev>';
+      const from = resolveNetlifyFromEmail();
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
@@ -152,27 +269,58 @@ async function defaultDispatchOtpEmail(payload: {
         })
       });
       if (res.ok) {
-        return { success: true, provider: 'RESEND' };
+        const data = (await res.json().catch(() => ({}))) as any;
+        if (data?.id) {
+          console.log(`[EMAIL_DISPATCH] Resend accepted ${payload.type} (messageId: ${data.id})`);
+          return { success: true, provider: 'RESEND_API', messageId: String(data.id) };
+        }
+        lastFailure = {
+          success: false,
+          provider: 'RESEND_API',
+          errorCode: 'EMAIL_DELIVERY_FAILED',
+          error: 'Resend did not return a delivery confirmation ID.',
+          httpStatus: 502
+        };
+      } else {
+        const errTxt = await res.text().catch(() => '');
+        const classified = classifyNetlifyEmailError(errTxt, res.status);
+        console.error(`[EMAIL_DISPATCH_ERROR] Resend HTTP ${res.status} (${classified.errorCode}): ${errTxt.slice(0, 160)}`);
+        lastFailure = {
+          success: false,
+          provider: 'RESEND_API',
+          errorCode: classified.errorCode,
+          error: classified.userMessage,
+          httpStatus: classified.httpStatus
+        };
       }
-      const errTxt = await res.text().catch(() => '');
-      console.error(`[EMAIL_DISPATCH_ERROR] Resend HTTP ${res.status}: ${errTxt.slice(0, 120)}`);
     } catch (err: any) {
-      console.error('[EMAIL_DISPATCH_ERROR] Resend network failure:', err?.message || 'unknown');
+      const classified = classifyNetlifyEmailError(err?.message || '');
+      console.error('[EMAIL_DISPATCH_ERROR] Resend network failure:', (err?.message || 'unknown').slice(0, 160));
+      lastFailure = {
+        success: false,
+        provider: 'RESEND_API',
+        errorCode: classified.errorCode,
+        error: classified.userMessage,
+        httpStatus: classified.httpStatus
+      };
     }
   }
 
-  const brevoKey = process.env.BREVO_API_KEY;
-  if (brevoKey && brevoKey.trim().length > 10) {
+  const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+  if (!isPlaceholderKey(brevoKey)) {
     try {
-      const senderEmail = process.env.BREVO_FROM_EMAIL || 'noreply@hostelease.ng';
+      const rawFrom = resolveNetlifyFromEmail();
+      const match = rawFrom.match(/^(.*?)<([^>]+)>$/);
+      const senderName = match ? match[1].trim().replace(/^"|"$/g, '') || 'Hostel Ease' : 'Hostel Ease';
+      const senderEmail = match ? match[2].trim() : rawFrom.trim();
       const res = await fetch('https://api.brevo.com/v3/smtp/email', {
         method: 'POST',
         headers: {
-          'api-key': brevoKey.trim(),
+          'api-key': brevoKey,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          sender: { name: 'Hostel Ease', email: senderEmail },
+          sender: { name: senderName, email: senderEmail },
           to: [{ email: payload.to, name: payload.fullName || payload.to }],
           subject: payload.subject,
           htmlContent: payload.html,
@@ -180,23 +328,50 @@ async function defaultDispatchOtpEmail(payload: {
         })
       });
       if (res.ok) {
-        return { success: true, provider: 'BREVO' };
+        const data = (await res.json().catch(() => ({}))) as any;
+        if (data?.messageId) {
+          console.log(`[EMAIL_DISPATCH] Brevo accepted ${payload.type} (messageId: ${data.messageId})`);
+          return { success: true, provider: 'BREVO_API', messageId: String(data.messageId) };
+        }
+      } else {
+        const errTxt = await res.text().catch(() => '');
+        const classified = classifyNetlifyEmailError(errTxt, res.status);
+        console.error(`[EMAIL_DISPATCH_ERROR] Brevo HTTP ${res.status} (${classified.errorCode}): ${errTxt.slice(0, 160)}`);
+        lastFailure = {
+          success: false,
+          provider: 'BREVO_API',
+          errorCode: classified.errorCode,
+          error: classified.userMessage,
+          httpStatus: classified.httpStatus
+        };
       }
-      const errTxt = await res.text().catch(() => '');
-      console.error(`[EMAIL_DISPATCH_ERROR] Brevo HTTP ${res.status}: ${errTxt.slice(0, 120)}`);
     } catch (err: any) {
-      console.error('[EMAIL_DISPATCH_ERROR] Brevo network failure:', err?.message || 'unknown');
+      const classified = classifyNetlifyEmailError(err?.message || '');
+      console.error('[EMAIL_DISPATCH_ERROR] Brevo network failure:', (err?.message || 'unknown').slice(0, 160));
+      lastFailure = {
+        success: false,
+        provider: 'BREVO_API',
+        errorCode: classified.errorCode,
+        error: classified.userMessage,
+        httpStatus: classified.httpStatus
+      };
     }
   }
 
-  // Never log OTP codes or secrets in production!
-  if (process.env.NODE_ENV !== 'production' && !process.env.NETLIFY) {
-    console.log(`[DEV_OTP_FALLBACK] ${payload.type} for ${payload.to} -> ${payload.otpCode} (5 min expiry)`);
-  } else {
-    console.warn(`[EMAIL_SERVICE] No RESEND_API_KEY or BREVO_API_KEY configured in environment for ${payload.type}.`);
+  // NEVER return fake success and NEVER log OTP codes or API secrets
+  if (lastFailure) {
+    return lastFailure;
   }
 
-  return { success: true, provider: 'DEVELOPMENT_FALLBACK' };
+  console.error(`[EMAIL_SERVICE] Cannot send ${payload.type}: no RESEND_API_KEY or BREVO_API_KEY configured.`);
+  return {
+    success: false,
+    provider: 'NONE',
+    errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+    error:
+      'Email delivery service is not configured yet. Please configure RESEND_API_KEY and EMAIL_FROM in Netlify Environment Variables.',
+    httpStatus: 503
+  };
 }
 
 export interface DurableUserRecord {
@@ -704,6 +879,13 @@ export async function handleUserDirectoryRequest(
 
   try {
     // =========================================================================
+    // 0. GET /api/auth/email-status — Sanitized Email Provider Diagnostic
+    // =========================================================================
+    if (pathname === '/api/auth/email-status' && req.method === 'GET') {
+      return jsonResponse(getNetlifyEmailConfigStatus(), 200);
+    }
+
+    // =========================================================================
     // 1. POST /api/auth/register — Validates Details & Sends 6-Digit Email OTP
     // =========================================================================
     if (pathname === '/api/auth/register' && req.method === 'POST') {
@@ -830,12 +1012,6 @@ export async function handleUserDirectoryRequest(
         createdAt: nowIso
       };
 
-      const pendingList = (await loadPendingVerifications()).filter(
-        p => normalizeEmail(p.email) !== email && Date.parse(p.expiresAt) > Date.now()
-      );
-      pendingList.unshift(pendingRecord);
-      await savePendingVerifications(pendingList);
-
       const template = buildOtpEmailTemplate('VERIFY_EMAIL', fullName, otpCode);
       const emailRes = await emailDispatcher({
         type: 'VERIFY_EMAIL',
@@ -846,15 +1022,20 @@ export async function handleUserDirectoryRequest(
       });
 
       if (!emailRes.success) {
-        await savePendingVerifications(pendingList.filter(p => p.id !== pendingRecord.id));
         return jsonResponse(
           {
-            error: 'EMAIL_DELIVERY_FAILED',
-            message: 'Unable to send verification email right now. Please try again shortly.'
+            error: emailRes.errorCode || 'EMAIL_DELIVERY_FAILED',
+            message: emailRes.error || 'Unable to send verification email right now. Please try again shortly.'
           },
-          502
+          emailRes.httpStatus || 502
         );
       }
+
+      const pendingList = (await loadPendingVerifications()).filter(
+        p => normalizeEmail(p.email) !== email && Date.parse(p.expiresAt) > Date.now()
+      );
+      pendingList.unshift(pendingRecord);
+      await savePendingVerifications(pendingList);
 
       return jsonResponse(
         {
@@ -1061,12 +1242,6 @@ export async function handleUserDirectoryRequest(
 
       const newOtp = generateSixDigitOtp();
       const nowIso = new Date().toISOString();
-      pending.otpHash = hashOtp(newOtp);
-      pending.expiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
-      pending.attempts = 0;
-      pending.resendCount = (pending.resendCount || 0) + 1;
-      pending.lastSentAt = nowIso;
-      await savePendingVerifications(pendingList);
 
       const template = buildOtpEmailTemplate('VERIFY_EMAIL', pending.fullName, newOtp);
       const emailRes = await emailDispatcher({
@@ -1079,10 +1254,20 @@ export async function handleUserDirectoryRequest(
 
       if (!emailRes.success) {
         return jsonResponse(
-          { error: 'EMAIL_DELIVERY_FAILED', message: 'Unable to send verification email right now.' },
-          502
+          {
+            error: emailRes.errorCode || 'EMAIL_DELIVERY_FAILED',
+            message: emailRes.error || 'Unable to send verification email right now.'
+          },
+          emailRes.httpStatus || 502
         );
       }
+
+      pending.otpHash = hashOtp(newOtp);
+      pending.expiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
+      pending.attempts = 0;
+      pending.resendCount = (pending.resendCount || 0) + 1;
+      pending.lastSentAt = nowIso;
+      await savePendingVerifications(pendingList);
 
       return jsonResponse(
         {
@@ -1144,7 +1329,26 @@ export async function handleUserDirectoryRequest(
       const resetToken = crypto.randomBytes(32).toString('hex');
       const nowIso = new Date().toISOString();
 
-      // Invalidate previous unused resets for this user
+      const template = buildOtpEmailTemplate('PASSWORD_RESET', user.fullName, resetCode);
+      const emailRes = await emailDispatcher({
+        type: 'PASSWORD_RESET',
+        to: email,
+        fullName: user.fullName,
+        otpCode: resetCode,
+        ...template
+      });
+
+      if (!emailRes.success) {
+        return jsonResponse(
+          {
+            error: emailRes.errorCode || 'EMAIL_DELIVERY_FAILED',
+            message: emailRes.error || 'Unable to send password reset email right now.'
+          },
+          emailRes.httpStatus || 502
+        );
+      }
+
+      // Invalidate previous unused resets for this user ONLY after provider accepts the email
       for (const r of resets) {
         if (r.userId === user.id && !r.used) {
           r.used = true;
@@ -1164,22 +1368,6 @@ export async function handleUserDirectoryRequest(
       });
 
       await savePasswordResets(resets.slice(0, 500));
-
-      const template = buildOtpEmailTemplate('PASSWORD_RESET', user.fullName, resetCode);
-      const emailRes = await emailDispatcher({
-        type: 'PASSWORD_RESET',
-        to: email,
-        fullName: user.fullName,
-        otpCode: resetCode,
-        ...template
-      });
-
-      if (!emailRes.success) {
-        return jsonResponse(
-          { error: 'EMAIL_DELIVERY_FAILED', message: 'Unable to send password reset email right now.' },
-          502
-        );
-      }
 
       return jsonResponse(
         {

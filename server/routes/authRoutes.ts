@@ -129,7 +129,16 @@ router.post('/register', async (req, res: Response) => {
       studentDetails: studentDetails || null
     });
 
-    // Store pending verification record (account is NOT created until OTP is verified)
+    // Send 6-digit OTP email FIRST — do NOT store pending record or claim OTP was sent if delivery fails
+    const emailResult = await emailService.sendVerificationOTP(cleanEmail, otpCode, fullName.trim());
+    if (!emailResult.success) {
+      return res.status(emailResult.httpStatus || 502).json({
+        error: emailResult.errorCode || 'EMAIL_DELIVERY_FAILED',
+        message: emailResult.error || 'Unable to send verification email right now. Please try again in a moment.'
+      });
+    }
+
+    // Store pending verification record ONLY after provider accepted the email (account still NOT created until OTP is verified)
     db.transaction(() => {
       db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
       db.prepare(`
@@ -153,16 +162,6 @@ router.post('/register', async (req, res: Response) => {
         nowIso
       );
     })();
-
-    // Send 6-digit OTP email via configured email service (Resend / Brevo / SMTP)
-    const emailResult = await emailService.sendVerificationOTP(cleanEmail, otpCode, fullName.trim());
-    if (!emailResult.success) {
-      db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
-      return res.status(502).json({
-        error: 'EMAIL_DELIVERY_FAILED',
-        message: 'Unable to send verification email right now. Please try again in a moment.'
-      });
-    }
 
     return res.status(200).json({
       success: true,
@@ -403,19 +402,20 @@ router.post('/resend-verification', async (req, res: Response) => {
     const nowIso = new Date().toISOString();
     const newExpiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
 
+    // Send email FIRST so a delivery failure does NOT lock out retries with a 60s cooldown
+    const emailResult = await emailService.sendVerificationOTP(cleanEmail, newOtp, pending.full_name);
+    if (!emailResult.success) {
+      return res.status(emailResult.httpStatus || 502).json({
+        error: emailResult.errorCode || 'EMAIL_DELIVERY_FAILED',
+        message: emailResult.error || 'Unable to send verification email right now. Please try again shortly.'
+      });
+    }
+
     db.prepare(`
       UPDATE email_verifications
       SET otp_hash = ?, expires_at = ?, attempts = 0, resend_count = COALESCE(resend_count, 0) + 1, last_sent_at = ?
       WHERE id = ?
     `).run(newOtpHash, newExpiresAt, nowIso, pending.id);
-
-    const emailResult = await emailService.sendVerificationOTP(cleanEmail, newOtp, pending.full_name);
-    if (!emailResult.success) {
-      return res.status(502).json({
-        error: 'EMAIL_DELIVERY_FAILED',
-        message: 'Unable to send verification email right now. Please try again shortly.'
-      });
-    }
 
     return res.status(200).json({
       success: true,
@@ -489,6 +489,15 @@ router.post('/forgot-password', async (req, res: Response) => {
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString(); // 5 minutes
 
+    // Send 6-digit OTP email FIRST — do NOT persist reset record or start cooldown if delivery fails
+    const emailResult = await emailService.sendPasswordResetEmail(cleanEmail, resetToken, user.fullName, resetCode);
+    if (!emailResult.success) {
+      return res.status(emailResult.httpStatus || 502).json({
+        error: emailResult.errorCode || 'EMAIL_DELIVERY_FAILED',
+        message: emailResult.error || 'Unable to send password reset email right now. Please try again shortly.'
+      });
+    }
+
     db.transaction(() => {
       // Invalidate any previously issued unused reset OTPs for this user
       db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0').run(user.id);
@@ -505,15 +514,6 @@ router.post('/forgot-password', async (req, res: Response) => {
         nowIso
       );
     })();
-
-    // Send 6-digit OTP email via configured email service
-    const emailResult = await emailService.sendPasswordResetEmail(cleanEmail, resetToken, user.fullName, resetCode);
-    if (!emailResult.success) {
-      return res.status(502).json({
-        error: 'EMAIL_DELIVERY_FAILED',
-        message: 'Unable to send password reset email right now. Please try again shortly.'
-      });
-    }
 
     return res.status(200).json({
       success: true,

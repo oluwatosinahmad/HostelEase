@@ -56,18 +56,52 @@ async function run() {
   const expiredEmail = `otp_expired_${ts}@lautech.edu.ng`;
   const testEmails = [studentEmail, agentEmail, expiredEmail];
 
-  // Spy on emailService to capture generated 6-digit OTPs while verifying real method invocation
+  // Spy on emailService to capture generated 6-digit OTPs while testing BOTH failure & delivery paths
   const captured: CapturedEmail[] = [];
   const origSendVerify = emailService.sendVerificationOTP.bind(emailService);
   const origSendReset = emailService.sendPasswordResetEmail.bind(emailService);
 
+  let simulateMode: 'PASS_THROUGH' | 'ACCEPT_WITH_MSG_ID' | 'REJECT_UNVERIFIED_SENDER' = 'PASS_THROUGH';
+
   emailService.sendVerificationOTP = async (toEmail: string, otpCode: string, fullName?: string) => {
     captured.push({ kind: 'VERIFY_EMAIL', to: toEmail.toLowerCase(), code: otpCode });
-    return await origSendVerify(toEmail, otpCode, fullName);
+    if (simulateMode === 'PASS_THROUGH') {
+      return await origSendVerify(toEmail, otpCode, fullName);
+    }
+    if (simulateMode === 'REJECT_UNVERIFIED_SENDER') {
+      return {
+        success: false,
+        provider: 'RESEND_API',
+        errorCode: 'EMAIL_SENDER_NOT_VERIFIED',
+        error: 'Email delivery was rejected because the sender email/domain is not verified with Resend.',
+        httpStatus: 502
+      };
+    }
+    return {
+      success: true,
+      provider: 'RESEND_API',
+      messageId: `re_test_verify_${Date.now()}`
+    };
   };
   emailService.sendPasswordResetEmail = async (toEmail: string, resetToken: string, fullName?: string, resetCode?: string) => {
     captured.push({ kind: 'PASSWORD_RESET', to: toEmail.toLowerCase(), code: resetCode || '', token: resetToken });
-    return await origSendReset(toEmail, resetToken, fullName, resetCode);
+    if (simulateMode === 'PASS_THROUGH') {
+      return await origSendReset(toEmail, resetToken, fullName, resetCode);
+    }
+    if (simulateMode === 'REJECT_UNVERIFIED_SENDER') {
+      return {
+        success: false,
+        provider: 'RESEND_API',
+        errorCode: 'EMAIL_SENDER_NOT_VERIFIED',
+        error: 'Email delivery was rejected because the sender email/domain is not verified with Resend.',
+        httpStatus: 502
+      };
+    }
+    return {
+      success: true,
+      provider: 'RESEND_API',
+      messageId: `re_test_reset_${Date.now()}`
+    };
   };
 
   const getLatestCode = (kind: 'VERIFY_EMAIL' | 'PASSWORD_RESET', email: string) => {
@@ -96,7 +130,65 @@ async function run() {
   };
 
   try {
-    console.log('--- PART A: Express + SQLite (data/hostel_ease.db) ---');
+    console.log('--- PART A: Real Error Handling When Email Provider Is Missing / Rejects ---');
+
+    // 0A. Without API credentials configured, backend MUST NOT return fake 200 success
+    simulateMode = 'PASS_THROUGH';
+    const prevResend = process.env.RESEND_API_KEY;
+    const prevBrevo = process.env.BREVO_API_KEY;
+    const prevSmtpPass = process.env.SMTP_PASS;
+    delete process.env.RESEND_API_KEY;
+    delete process.env.BREVO_API_KEY;
+    delete process.env.SMTP_PASS;
+
+    const noProviderReg = await post('/api/auth/register', {
+      email: studentEmail,
+      password: 'StudentPassword1!',
+      fullName: 'Kemi Adeyemi',
+      phone: '08030001122',
+      role: 'STUDENT'
+    });
+    assert(
+      noProviderReg.status === 503 && noProviderReg.json.error === 'EMAIL_PROVIDER_NOT_CONFIGURED',
+      'Missing email provider returns HTTP 503 EMAIL_PROVIDER_NOT_CONFIGURED (never fake HTTP 200)'
+    );
+    assert(
+      !db.prepare('SELECT id FROM email_verifications WHERE LOWER(email) = ?').get(studentEmail) &&
+        !db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(studentEmail),
+      'Failed delivery does NOT create user or leave orphan verification record (safe to retry)'
+    );
+
+    const noProviderForgot = await post('/api/auth/forgot-password', { email: 'student@lautech.edu.ng' });
+    assert(
+      noProviderForgot.status === 503 && noProviderForgot.json.error === 'EMAIL_PROVIDER_NOT_CONFIGURED',
+      'Forgot password with missing provider returns HTTP 503 (never claims reset email was sent)'
+    );
+
+    // 0B. When provider rejects unverified sender, return HTTP 502 and allow immediate retry
+    simulateMode = 'REJECT_UNVERIFIED_SENDER';
+    const rejectedReg = await post('/api/auth/register', {
+      email: studentEmail,
+      password: 'StudentPassword1!',
+      fullName: 'Kemi Adeyemi',
+      phone: '08030001122',
+      role: 'STUDENT'
+    });
+    assert(
+      rejectedReg.status === 502 && rejectedReg.json.error === 'EMAIL_SENDER_NOT_VERIFIED',
+      'Unverified sender rejection returns HTTP 502 EMAIL_SENDER_NOT_VERIFIED with actionable error'
+    );
+    assert(
+      !db.prepare('SELECT id FROM email_verifications WHERE LOWER(email) = ?').get(studentEmail),
+      'Rejected delivery leaves zero pending records so user can retry safely'
+    );
+
+    // Restore original env vars and switch to provider-accepted mode for full E2E OTP flow
+    if (prevResend !== undefined) process.env.RESEND_API_KEY = prevResend;
+    if (prevBrevo !== undefined) process.env.BREVO_API_KEY = prevBrevo;
+    if (prevSmtpPass !== undefined) process.env.SMTP_PASS = prevSmtpPass;
+    simulateMode = 'ACCEPT_WITH_MSG_ID';
+
+    console.log('\n--- PART B: Express + SQLite Full OTP Lifecycle (data/hostel_ease.db) ---');
 
     // 1. New Student Registration -> Pending OTP (Account NOT yet created)
     const regStudent = await post('/api/auth/register', {
@@ -264,9 +356,40 @@ async function run() {
     const verifyExpiredReset = await post('/api/auth/verify-reset-otp', { email: studentEmail, code: expiredResetOtp });
     assert(verifyExpiredReset.status === 400 && verifyExpiredReset.json.error === 'EXPIRED_RESET_REQUEST', 'Expired password reset OTP (>5 min) is rejected');
 
-    console.log('\n--- PART B: Netlify Serverless Function (netlify/functions/user-directory.ts) ---');
+    console.log('\n--- PART C: Netlify Serverless Function (netlify/functions/user-directory.ts) ---');
 
     const memStore = createMemoryBlobStore();
+
+    // Verify Netlify function returns HTTP 503 when no provider is configured (never fake 200)
+    const savedNfResend = process.env.RESEND_API_KEY;
+    const savedNfBrevo = process.env.BREVO_API_KEY;
+    delete process.env.RESEND_API_KEY;
+    delete process.env.BREVO_API_KEY;
+    const nfNoCredsReq = new Request('https://hostele.netlify.app/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: `netlify_nocreds_${ts}@lautech.edu.ng`,
+        password: 'NetlifyPass123!',
+        fullName: 'No Creds Test',
+        role: 'STUDENT'
+      })
+    });
+    const nfNoCredsRes = await handleUserDirectoryRequest(nfNoCredsReq, memStore);
+    const nfNoCredsJson = (await nfNoCredsRes.json().catch(() => ({}))) as any;
+    assert(
+      nfNoCredsRes.status === 503 && nfNoCredsJson.error === 'EMAIL_PROVIDER_NOT_CONFIGURED',
+      '[Netlify] Missing email credentials returns HTTP 503 EMAIL_PROVIDER_NOT_CONFIGURED (never fake HTTP 200)'
+    );
+    const nfStatusRes = await handleUserDirectoryRequest(new Request('https://hostele.netlify.app/api/auth/email-status'), memStore);
+    const nfStatusJson = (await nfStatusRes.json().catch(() => ({}))) as any;
+    assert(
+      nfStatusRes.status === 200 && nfStatusJson.isConfigured === false && nfStatusJson.activeProvider === 'NONE',
+      '[Netlify] GET /api/auth/email-status reports accurate sanitized diagnostic status'
+    );
+    if (savedNfResend !== undefined) process.env.RESEND_API_KEY = savedNfResend;
+    if (savedNfBrevo !== undefined) process.env.BREVO_API_KEY = savedNfBrevo;
+
     const fnEmails: Array<{ type: string; to: string; otpCode: string }> = [];
     const callFn = async (path: string, body: any) => {
       const req = new Request(`https://hostele.netlify.app${path}`, {
@@ -276,7 +399,7 @@ async function run() {
       });
       const res = await handleUserDirectoryRequest(req, memStore, async (p) => {
         fnEmails.push({ type: p.type, to: p.to, otpCode: p.otpCode });
-        return { success: true, provider: 'TEST_CAPTURE' };
+        return { success: true, provider: 'RESEND_API', messageId: `re_nf_${Date.now()}` };
       });
       return { status: res.status, json: await res.json().catch(() => ({})) };
     };

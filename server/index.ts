@@ -1,6 +1,6 @@
+import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -47,8 +47,6 @@ import { authRateLimiter, paymentRateLimiter, bookingRateLimiter, generalApiRate
 import monitoringRoutes from './routes/monitoringRoutes';
 import { syncService } from './services/syncService';
 import { reconcileMissingProfiles } from './services/userProfileService';
-
-dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
