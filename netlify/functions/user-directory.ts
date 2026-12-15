@@ -6,6 +6,12 @@ import snapshotData from '../../src/data/initialDataSnapshot.json';
 // Durable Netlify Blobs store name (strong consistency across all global edge regions)
 const BLOBS_STORE_NAME = 'hostelease-user-directory';
 const USERS_INDEX_KEY = 'users-v1';
+const PENDING_VERIFICATIONS_KEY = 'pending-verifications-v1';
+const PASSWORD_RESETS_KEY = 'password-resets-v1';
+
+const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_MAX_ATTEMPTS = 5;
 
 const JWT_SECRET =
   process.env.AUTH_JWT_SECRET ||
@@ -14,6 +20,184 @@ const JWT_SECRET =
 
 const EMAIL_REGEX =
   /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+export interface PendingEmailVerification {
+  id: string;
+  email: string;
+  otpHash: string;
+  fullName: string;
+  passwordHash: string;
+  phone: string;
+  role: 'STUDENT' | 'PROVIDER';
+  avatarUrl: string;
+  department?: string;
+  level?: string;
+  matricNo?: string;
+  gender?: string;
+  businessName?: string;
+  address?: string;
+  idType?: string;
+  expiresAt: string;
+  attempts: number;
+  resendCount: number;
+  lastSentAt: string;
+  createdAt: string;
+}
+
+export interface DurablePasswordReset {
+  id: string;
+  userId: string;
+  email: string;
+  tokenHash: string;
+  otpCodeHash: string;
+  expiresAt: string;
+  used: boolean;
+  attempts: number;
+  createdAt: string;
+}
+
+export type OtpEmailDispatcher = (payload: {
+  type: 'VERIFY_EMAIL' | 'PASSWORD_RESET';
+  to: string;
+  fullName: string;
+  otpCode: string;
+  subject: string;
+  html: string;
+  text: string;
+}) => Promise<{ success: boolean; provider: string; error?: string }>;
+
+function hashOtp(value: string): string {
+  return crypto.createHash('sha256').update(String(value).trim()).digest('hex');
+}
+
+function safeHashEqual(hashA?: string | null, hashB?: string | null): boolean {
+  if (!hashA || !hashB) return false;
+  const a = Buffer.from(String(hashA), 'utf8');
+  const b = Buffer.from(String(hashB), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function generateSixDigitOtp(): string {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildOtpEmailTemplate(
+  type: 'VERIFY_EMAIL' | 'PASSWORD_RESET',
+  fullName: string,
+  otpCode: string
+): { subject: string; html: string; text: string } {
+  const safeName = escapeHtml(fullName || 'User');
+  const isVerify = type === 'VERIFY_EMAIL';
+  const subject = isVerify
+    ? 'Verify Your Hostel Ease Account — 6-Digit Code'
+    : 'Hostel Ease Password Reset — 6-Digit Code';
+  const title = isVerify ? 'Verify Your Email Address' : 'Password Reset Verification Code';
+  const intro = isVerify
+    ? 'Welcome to <strong>Hostel Ease</strong>! Enter the 6-digit verification code below to activate your account:'
+    : 'We received a request to reset your <strong>Hostel Ease</strong> password. Enter this 6-digit verification code to continue:';
+  const html = `<!DOCTYPE html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;padding:24px;color:#0f172a;">
+  <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #e2e8f0;">
+    <div style="background:#0f172a;padding:24px;text-align:center;">
+      <h1 style="margin:0;color:#ffffff;font-size:22px;">Hostel <span style="color:#10b981;">Ease</span></h1>
+      <p style="margin:6px 0 0;color:#94a3b8;font-size:12px;">LAUTECH Accommodation Platform</p>
+    </div>
+    <div style="padding:28px;">
+      <h2 style="margin:0 0 12px;font-size:18px;color:#0f172a;">${title}</h2>
+      <p style="margin:0 0 16px;font-size:14px;color:#475569;">Hello ${safeName},</p>
+      <p style="margin:0 0 20px;font-size:14px;color:#475569;line-height:1.6;">${intro}</p>
+      <div style="background:#f1f5f9;border:2px dashed #10b981;border-radius:12px;padding:20px;text-align:center;margin:20px 0;">
+        <span style="font-size:32px;font-weight:900;letter-spacing:8px;color:#0f172a;font-family:monospace;">${otpCode}</span>
+      </div>
+      <p style="margin:0;font-size:12px;color:#64748b;">This single-use code expires in <strong>5 minutes</strong>. If you did not request this, you can safely ignore this email.</p>
+    </div>
+  </div></body></html>`;
+  const text = `Hello ${fullName || 'User'},\n\nYour Hostel Ease ${isVerify ? 'email verification' : 'password reset'} code is: ${otpCode}\n\nThis single-use code expires in 5 minutes.\n\nHostel Ease Team`;
+  return { subject, html, text };
+}
+
+async function defaultDispatchOtpEmail(payload: {
+  type: 'VERIFY_EMAIL' | 'PASSWORD_RESET';
+  to: string;
+  fullName: string;
+  otpCode: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<{ success: boolean; provider: string; error?: string }> {
+  const resendKey = process.env.RESEND_API_KEY;
+  if (resendKey && resendKey.startsWith('re_') && !resendKey.includes('demo_key')) {
+    try {
+      const from = process.env.RESEND_FROM_EMAIL || 'Hostel Ease <onboarding@resend.dev>';
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          from,
+          to: [payload.to],
+          subject: payload.subject,
+          html: payload.html,
+          text: payload.text
+        })
+      });
+      if (res.ok) {
+        return { success: true, provider: 'RESEND' };
+      }
+      const errTxt = await res.text().catch(() => '');
+      console.error(`[EMAIL_DISPATCH_ERROR] Resend HTTP ${res.status}: ${errTxt.slice(0, 120)}`);
+    } catch (err: any) {
+      console.error('[EMAIL_DISPATCH_ERROR] Resend network failure:', err?.message || 'unknown');
+    }
+  }
+
+  const brevoKey = process.env.BREVO_API_KEY;
+  if (brevoKey && brevoKey.trim().length > 10) {
+    try {
+      const senderEmail = process.env.BREVO_FROM_EMAIL || 'noreply@hostelease.ng';
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': brevoKey.trim(),
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          sender: { name: 'Hostel Ease', email: senderEmail },
+          to: [{ email: payload.to, name: payload.fullName || payload.to }],
+          subject: payload.subject,
+          htmlContent: payload.html,
+          textContent: payload.text
+        })
+      });
+      if (res.ok) {
+        return { success: true, provider: 'BREVO' };
+      }
+      const errTxt = await res.text().catch(() => '');
+      console.error(`[EMAIL_DISPATCH_ERROR] Brevo HTTP ${res.status}: ${errTxt.slice(0, 120)}`);
+    } catch (err: any) {
+      console.error('[EMAIL_DISPATCH_ERROR] Brevo network failure:', err?.message || 'unknown');
+    }
+  }
+
+  // Never log OTP codes or secrets in production!
+  if (process.env.NODE_ENV !== 'production' && !process.env.NETLIFY) {
+    console.log(`[DEV_OTP_FALLBACK] ${payload.type} for ${payload.to} -> ${payload.otpCode} (5 min expiry)`);
+  } else {
+    console.warn(`[EMAIL_SERVICE] No RESEND_API_KEY or BREVO_API_KEY configured in environment for ${payload.type}.`);
+  }
+
+  return { success: true, provider: 'DEVELOPMENT_FALLBACK' };
+}
 
 export interface DurableUserRecord {
   id: string;
@@ -486,7 +670,8 @@ async function authenticateRequest(
 // =============================================================================
 export async function handleUserDirectoryRequest(
   req: Request,
-  storeOverride?: BlobStoreAdapter
+  storeOverride?: BlobStoreAdapter,
+  emailDispatcher: OtpEmailDispatcher = defaultDispatchOtpEmail
 ): Promise<Response> {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -499,9 +684,27 @@ export async function handleUserDirectoryRequest(
 
   const store = storeOverride || getNetlifyBlobAdapter();
 
+  const loadPendingVerifications = async (): Promise<PendingEmailVerification[]> => {
+    const existing = await store.getJSON<PendingEmailVerification[]>(PENDING_VERIFICATIONS_KEY);
+    return Array.isArray(existing) ? existing : [];
+  };
+
+  const savePendingVerifications = async (records: PendingEmailVerification[]): Promise<void> => {
+    await store.setJSON(PENDING_VERIFICATIONS_KEY, records);
+  };
+
+  const loadPasswordResets = async (): Promise<DurablePasswordReset[]> => {
+    const existing = await store.getJSON<DurablePasswordReset[]>(PASSWORD_RESETS_KEY);
+    return Array.isArray(existing) ? existing : [];
+  };
+
+  const savePasswordResets = async (records: DurablePasswordReset[]): Promise<void> => {
+    await store.setJSON(PASSWORD_RESETS_KEY, records);
+  };
+
   try {
     // =========================================================================
-    // 1. POST /api/auth/register — Student & Agent Registration (Durable Blobs)
+    // 1. POST /api/auth/register — Validates Details & Sends 6-Digit Email OTP
     // =========================================================================
     if (pathname === '/api/auth/register' && req.method === 'POST') {
       const body = (await req.json().catch(() => ({}))) as any;
@@ -591,8 +794,8 @@ export async function handleUserDirectoryRequest(
         );
       }
 
-      const now = new Date().toISOString();
-      const userId = `usr-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+      const otpCode = generateSixDigitOtp();
       const passwordHash = bcrypt.hashSync(password, 10);
 
       const businessName =
@@ -601,18 +804,15 @@ export async function handleUserDirectoryRequest(
             `${fullName} Accommodations`
           : undefined;
 
-      const newUser: DurableUserRecord = {
-        id: userId,
-        fullName,
+      const pendingRecord: PendingEmailVerification = {
+        id: `ver-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
         email,
+        otpHash: hashOtp(otpCode),
+        fullName,
+        passwordHash,
         phone,
         role: normalizedRole,
-        passwordHash,
         avatarUrl,
-        accountStatus: 'ACTIVE',
-        isActive: true,
-        emailVerified: true,
-        verificationStatus: normalizedRole === 'PROVIDER' ? 'PENDING' : 'VERIFIED',
         department: body.studentDetails?.department ? String(body.studentDetails.department).trim() : undefined,
         level: body.studentDetails?.level ? String(body.studentDetails.level).trim() : undefined,
         matricNo:
@@ -623,45 +823,539 @@ export async function handleUserDirectoryRequest(
         businessName,
         address: body.providerDetails?.address ? String(body.providerDetails.address).trim() : undefined,
         idType: normalizedRole === 'PROVIDER' ? String(body.providerDetails?.idType || 'NIN') : undefined,
+        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS).toISOString(),
+        attempts: 0,
+        resendCount: 0,
+        lastSentAt: nowIso,
+        createdAt: nowIso
+      };
+
+      const pendingList = (await loadPendingVerifications()).filter(
+        p => normalizeEmail(p.email) !== email && Date.parse(p.expiresAt) > Date.now()
+      );
+      pendingList.unshift(pendingRecord);
+      await savePendingVerifications(pendingList);
+
+      const template = buildOtpEmailTemplate('VERIFY_EMAIL', fullName, otpCode);
+      const emailRes = await emailDispatcher({
+        type: 'VERIFY_EMAIL',
+        to: email,
+        fullName,
+        otpCode,
+        ...template
+      });
+
+      if (!emailRes.success) {
+        await savePendingVerifications(pendingList.filter(p => p.id !== pendingRecord.id));
+        return jsonResponse(
+          {
+            error: 'EMAIL_DELIVERY_FAILED',
+            message: 'Unable to send verification email right now. Please try again shortly.'
+          },
+          502
+        );
+      }
+
+      return jsonResponse(
+        {
+          success: true,
+          verificationRequired: true,
+          email,
+          expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+          cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+          message:
+            'We have sent a 6-digit verification code to your email address. Enter it within 5 minutes to activate your account.'
+        },
+        200
+      );
+    }
+
+    // =========================================================================
+    // 1B. POST /api/auth/verify-email — Verifies 6-Digit OTP & Creates Account
+    // =========================================================================
+    if (pathname === '/api/auth/verify-email' && req.method === 'POST') {
+      const body = (await req.json().catch(() => ({}))) as any;
+      const email = normalizeEmail(body.email || '');
+      const cleanCode = String(body.code || '').trim();
+
+      if (!email || !cleanCode) {
+        return jsonResponse(
+          { error: 'MISSING_FIELDS', message: 'Email address and 6-digit verification code are required.' },
+          400
+        );
+      }
+
+      if (!/^\d{6}$/.test(cleanCode)) {
+        return jsonResponse(
+          { error: 'INVALID_OTP_FORMAT', message: 'Please enter the 6-digit numeric verification code.' },
+          400
+        );
+      }
+
+      const pendingList = await loadPendingVerifications();
+      const pending = pendingList.find(p => normalizeEmail(p.email) === email);
+
+      if (!pending) {
+        return jsonResponse(
+          {
+            error: 'VERIFICATION_NOT_FOUND',
+            message: 'No pending verification found for this email. Please sign up again or request a new code.'
+          },
+          400
+        );
+      }
+
+      if (Date.parse(pending.expiresAt) < Date.now()) {
+        await savePendingVerifications(pendingList.filter(p => p.id !== pending.id));
+        return jsonResponse(
+          {
+            error: 'OTP_EXPIRED',
+            message: 'This verification code has expired (valid for 5 minutes). Please request a new code.'
+          },
+          400
+        );
+      }
+
+      if ((pending.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+        return jsonResponse(
+          {
+            error: 'TOO_MANY_ATTEMPTS',
+            message: 'Too many incorrect verification attempts. Please request a new 6-digit code.'
+          },
+          429
+        );
+      }
+
+      if (!safeHashEqual(hashOtp(cleanCode), pending.otpHash)) {
+        pending.attempts = (pending.attempts || 0) + 1;
+        await savePendingVerifications(pendingList);
+        const remaining = Math.max(0, OTP_MAX_ATTEMPTS - pending.attempts);
+        return jsonResponse(
+          {
+            error: 'INVALID_OTP',
+            message:
+              remaining > 0
+                ? `Incorrect verification code. You have ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+                : 'Too many incorrect verification attempts. Please request a new 6-digit code.'
+          },
+          400
+        );
+      }
+
+      const users = await loadUsers(store);
+      const existing = users.find(u => normalizeEmail(u.email) === email);
+      if (existing) {
+        await savePendingVerifications(pendingList.filter(p => normalizeEmail(p.email) !== email));
+        return jsonResponse(
+          { error: 'EMAIL_ALREADY_REGISTERED', message: 'This email address is already registered. Please log in.' },
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+      const userId = `usr-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const newUser: DurableUserRecord = {
+        id: userId,
+        fullName: pending.fullName,
+        email,
+        phone: pending.phone,
+        role: pending.role,
+        passwordHash: pending.passwordHash,
+        avatarUrl: pending.avatarUrl,
+        accountStatus: 'ACTIVE',
+        isActive: true,
+        emailVerified: true,
+        verificationStatus: pending.role === 'PROVIDER' ? 'PENDING' : 'VERIFIED',
+        department: pending.department,
+        level: pending.level,
+        matricNo: pending.matricNo,
+        gender: pending.gender,
+        businessName: pending.businessName,
+        address: pending.address,
+        idType: pending.idType,
         profileInitialized: false,
         createdAt: now,
         updatedAt: now
       };
 
-      // Step 1: Persist authentication account record first (prevents duplicate emails on retries)
       users.unshift(newUser);
       await saveUsers(store, users);
 
-      // Step 2: Persist role-specific profile record with automatic retry; if it fails,
-      // do NOT falsely report complete registration (allows safe idempotent recovery without duplicates).
       try {
         await ensureProfileBlob(store, newUser, 1);
         newUser.profileInitialized = true;
         newUser.updatedAt = new Date().toISOString();
         await saveUsers(store, users);
       } catch (profileErr: any) {
-        console.error('[REGISTER_PROFILE_INIT_ERROR] Auth user created but profile blob failed:', userId, profileErr);
+        console.error('[VERIFY_PROFILE_INIT_ERROR] Auth user created but profile blob failed:', userId, profileErr);
         return jsonResponse(
           {
             error: 'PROFILE_INITIALIZATION_FAILED',
             code: 'PROFILE_INITIALIZATION_FAILED',
             recoverable: true,
             message:
-              'Your account credentials were created, but profile initialization temporarily failed. Please click Sign Up or Log In again to complete setup safely.'
+              'Your account credentials were verified, but profile initialization temporarily failed. Please log in or retry shortly to complete setup safely.'
           },
           503
         );
       }
 
+      // Single-use: permanently remove pending OTP record after account creation
+      await savePendingVerifications(pendingList.filter(p => normalizeEmail(p.email) !== email));
+
       const token = signAuthJwt(newUser);
       return jsonResponse(
         {
           success: true,
-          message: 'Account created successfully! Welcome to Hostel Ease.',
+          message: 'Email verified successfully! Your Hostel Ease account is now active.',
           token,
           user: sanitizeUserForClient(newUser)
         },
         201
+      );
+    }
+
+    // =========================================================================
+    // 1C. POST /api/auth/resend-verification — 60s Cooldown Fresh OTP
+    // =========================================================================
+    if (pathname === '/api/auth/resend-verification' && req.method === 'POST') {
+      const body = (await req.json().catch(() => ({}))) as any;
+      const email = normalizeEmail(body.email || '');
+
+      if (!email || !isValidEmail(email)) {
+        return jsonResponse({ error: 'INVALID_EMAIL', message: 'Please provide a valid email address.' }, 400);
+      }
+
+      const users = await loadUsers(store);
+      if (users.some(u => normalizeEmail(u.email) === email)) {
+        return jsonResponse(
+          { error: 'EMAIL_ALREADY_REGISTERED', message: 'This email address is already verified. Please log in.' },
+          409
+        );
+      }
+
+      const pendingList = await loadPendingVerifications();
+      const pending = pendingList.find(p => normalizeEmail(p.email) === email);
+      if (!pending) {
+        return jsonResponse(
+          {
+            error: 'VERIFICATION_NOT_FOUND',
+            message: 'No pending registration found for this email. Please complete sign up again.'
+          },
+          404
+        );
+      }
+
+      const elapsedMs = Date.now() - Date.parse(pending.lastSentAt || pending.createdAt);
+      if (elapsedMs >= 0 && elapsedMs < OTP_COOLDOWN_MS) {
+        const remainingSeconds = Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000));
+        return jsonResponse(
+          {
+            error: 'RESEND_COOLDOWN',
+            remainingSeconds,
+            message: `Please wait ${remainingSeconds} second${remainingSeconds === 1 ? '' : 's'} before requesting another code.`
+          },
+          429
+        );
+      }
+
+      const newOtp = generateSixDigitOtp();
+      const nowIso = new Date().toISOString();
+      pending.otpHash = hashOtp(newOtp);
+      pending.expiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
+      pending.attempts = 0;
+      pending.resendCount = (pending.resendCount || 0) + 1;
+      pending.lastSentAt = nowIso;
+      await savePendingVerifications(pendingList);
+
+      const template = buildOtpEmailTemplate('VERIFY_EMAIL', pending.fullName, newOtp);
+      const emailRes = await emailDispatcher({
+        type: 'VERIFY_EMAIL',
+        to: email,
+        fullName: pending.fullName,
+        otpCode: newOtp,
+        ...template
+      });
+
+      if (!emailRes.success) {
+        return jsonResponse(
+          { error: 'EMAIL_DELIVERY_FAILED', message: 'Unable to send verification email right now.' },
+          502
+        );
+      }
+
+      return jsonResponse(
+        {
+          success: true,
+          email,
+          cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+          expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+          message: 'A new 6-digit verification code has been sent to your email address.'
+        },
+        200
+      );
+    }
+
+    // =========================================================================
+    // 1D. POST /api/auth/forgot-password — 6-Digit Reset OTP (5-Min Expiry)
+    // =========================================================================
+    if (pathname === '/api/auth/forgot-password' && req.method === 'POST') {
+      const body = (await req.json().catch(() => ({}))) as any;
+      const email = normalizeEmail(body.email || '');
+
+      if (!email || !isValidEmail(email)) {
+        return jsonResponse({ error: 'Please enter a valid email address.' }, 400);
+      }
+
+      const users = await loadUsers(store);
+      const user = users.find(u => normalizeEmail(u.email) === email && u.isActive);
+
+      if (!user) {
+        return jsonResponse(
+          {
+            success: true,
+            email,
+            cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+            expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+            message: 'If an account exists with this email address, a 6-digit password reset code has been sent.'
+          },
+          200
+        );
+      }
+
+      const resets = await loadPasswordResets();
+      const latestForUser = resets.find(r => r.userId === user.id);
+      if (latestForUser) {
+        const elapsedMs = Date.now() - Date.parse(latestForUser.createdAt);
+        if (elapsedMs >= 0 && elapsedMs < OTP_COOLDOWN_MS) {
+          const remainingSeconds = Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000));
+          return jsonResponse(
+            {
+              error: 'RECOVERY_RATE_LIMITED',
+              remainingSeconds,
+              message: `A reset code was recently requested. Please wait ${remainingSeconds} second${remainingSeconds === 1 ? '' : 's'} before requesting a new one.`
+            },
+            429
+          );
+        }
+      }
+
+      const resetCode = generateSixDigitOtp();
+      const resetToken = crypto.randomBytes(32).toString('hex');
+      const nowIso = new Date().toISOString();
+
+      // Invalidate previous unused resets for this user
+      for (const r of resets) {
+        if (r.userId === user.id && !r.used) {
+          r.used = true;
+        }
+      }
+
+      resets.unshift({
+        id: `pwd-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        email,
+        tokenHash: hashOtp(resetToken),
+        otpCodeHash: hashOtp(resetCode),
+        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS).toISOString(),
+        used: false,
+        attempts: 0,
+        createdAt: nowIso
+      });
+
+      await savePasswordResets(resets.slice(0, 500));
+
+      const template = buildOtpEmailTemplate('PASSWORD_RESET', user.fullName, resetCode);
+      const emailRes = await emailDispatcher({
+        type: 'PASSWORD_RESET',
+        to: email,
+        fullName: user.fullName,
+        otpCode: resetCode,
+        ...template
+      });
+
+      if (!emailRes.success) {
+        return jsonResponse(
+          { error: 'EMAIL_DELIVERY_FAILED', message: 'Unable to send password reset email right now.' },
+          502
+        );
+      }
+
+      return jsonResponse(
+        {
+          success: true,
+          email,
+          cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+          expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+          message: 'If an account exists with this email address, a 6-digit password reset code has been sent.'
+        },
+        200
+      );
+    }
+
+    // =========================================================================
+    // 1E. POST /api/auth/verify-reset-otp — Validates Reset 6-Digit OTP
+    // =========================================================================
+    if (pathname === '/api/auth/verify-reset-otp' && req.method === 'POST') {
+      const body = (await req.json().catch(() => ({}))) as any;
+      const email = normalizeEmail(body.email || '');
+      const cleanCode = String(body.code || '').trim();
+
+      if (!email || !cleanCode) {
+        return jsonResponse(
+          { error: 'MISSING_FIELDS', message: 'Email address and 6-digit reset code are required.' },
+          400
+        );
+      }
+
+      if (!/^\d{6}$/.test(cleanCode)) {
+        return jsonResponse(
+          { error: 'INVALID_OTP_FORMAT', message: 'Please enter the 6-digit numeric reset code.' },
+          400
+        );
+      }
+
+      const resets = await loadPasswordResets();
+      const record = resets.find(r => normalizeEmail(r.email) === email && !r.used);
+
+      if (!record) {
+        return jsonResponse(
+          { error: 'INVALID_RESET_REQUEST', message: 'No active password reset code found. Please request a new code.' },
+          400
+        );
+      }
+
+      if (Date.parse(record.expiresAt) < Date.now()) {
+        record.used = true;
+        await savePasswordResets(resets);
+        return jsonResponse(
+          { error: 'EXPIRED_RESET_REQUEST', message: 'This password reset code has expired (valid for 5 minutes).' },
+          400
+        );
+      }
+
+      if ((record.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+        return jsonResponse(
+          { error: 'TOO_MANY_ATTEMPTS', message: 'Too many incorrect attempts. Please request a new 6-digit reset code.' },
+          429
+        );
+      }
+
+      if (!safeHashEqual(hashOtp(cleanCode), record.otpCodeHash)) {
+        record.attempts = (record.attempts || 0) + 1;
+        await savePasswordResets(resets);
+        const remaining = Math.max(0, OTP_MAX_ATTEMPTS - record.attempts);
+        return jsonResponse(
+          {
+            error: 'INVALID_CODE',
+            message:
+              remaining > 0
+                ? `Incorrect reset code. You have ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+                : 'Too many incorrect attempts. Please request a new 6-digit reset code.'
+          },
+          400
+        );
+      }
+
+      const verifiedResetToken = crypto.randomBytes(32).toString('hex');
+      record.tokenHash = hashOtp(verifiedResetToken);
+      await savePasswordResets(resets);
+
+      return jsonResponse(
+        {
+          success: true,
+          verified: true,
+          email,
+          resetToken: verifiedResetToken,
+          message: 'Verification code confirmed. Please enter your new password.'
+        },
+        200
+      );
+    }
+
+    // =========================================================================
+    // 1F. POST /api/auth/reset-password — Hashes New Password & Marks Used
+    // =========================================================================
+    if (pathname === '/api/auth/reset-password' && req.method === 'POST') {
+      const body = (await req.json().catch(() => ({}))) as any;
+      const email = normalizeEmail(body.email || '');
+      const code = body.code ? String(body.code).trim() : '';
+      const token = body.token ? String(body.token).trim() : '';
+      const newPassword = String(body.newPassword || '');
+
+      if (!email || (!code && !token) || !newPassword) {
+        return jsonResponse(
+          { error: 'Email, verification code or token, and new password are required.' },
+          400
+        );
+      }
+
+      if (newPassword.length < 6) {
+        return jsonResponse({ error: 'New password must be at least 6 characters long.' }, 400);
+      }
+
+      const resets = await loadPasswordResets();
+      const record = resets.find(r => normalizeEmail(r.email) === email && !r.used);
+
+      if (!record) {
+        return jsonResponse(
+          { error: 'INVALID_RESET_REQUEST', message: 'No active password recovery request found. Please request a new code.' },
+          400
+        );
+      }
+
+      if (Date.parse(record.expiresAt) < Date.now()) {
+        record.used = true;
+        await savePasswordResets(resets);
+        return jsonResponse(
+          { error: 'EXPIRED_RESET_REQUEST', message: 'Password reset code has expired (valid for 5 minutes).' },
+          400
+        );
+      }
+
+      if ((record.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+        return jsonResponse(
+          { error: 'TOO_MANY_ATTEMPTS', message: 'Too many incorrect attempts. Please request a new code.' },
+          429
+        );
+      }
+
+      const codeMatch = Boolean(code) && safeHashEqual(hashOtp(code), record.otpCodeHash);
+      const tokenMatch = Boolean(token) && safeHashEqual(hashOtp(token), record.tokenHash);
+
+      if (!codeMatch && !tokenMatch) {
+        record.attempts = (record.attempts || 0) + 1;
+        await savePasswordResets(resets);
+        return jsonResponse(
+          { error: 'INVALID_CODE', message: 'Invalid or expired password reset code.' },
+          400
+        );
+      }
+
+      const users = await loadUsers(store);
+      const targetUser = users.find(u => u.id === record.userId || normalizeEmail(u.email) === email);
+      if (!targetUser) {
+        return jsonResponse({ error: 'User account not found.' }, 404);
+      }
+
+      targetUser.passwordHash = bcrypt.hashSync(newPassword, 10);
+      targetUser.updatedAt = new Date().toISOString();
+      await saveUsers(store, users);
+
+      // Strictly single-use: invalidate all reset records for this user
+      for (const r of resets) {
+        if (r.userId === targetUser.id || normalizeEmail(r.email) === email) {
+          r.used = true;
+        }
+      }
+      await savePasswordResets(resets);
+
+      return jsonResponse(
+        {
+          success: true,
+          message: 'Password has been updated successfully! You can now log in with your new password.'
+        },
+        200
       );
     }
 

@@ -12,8 +12,9 @@ interface AuthContextType {
   login: (usernameOrEmail: string, password: string, role?: UserRole) => Promise<User>;
   register: (data: any) => Promise<any>;
   verifyEmail: (email: string, code: string) => Promise<User>;
-  resendVerification: (email: string) => Promise<void>;
-  forgotPassword: (email: string) => Promise<{ success: boolean; message: string; email?: string }>;
+  resendVerification: (email: string) => Promise<{ success: boolean; message: string; cooldownSeconds?: number }>;
+  forgotPassword: (email: string) => Promise<{ success: boolean; message: string; email?: string; cooldownSeconds?: number }>;
+  verifyResetOtp: (email: string, code: string) => Promise<{ success: boolean; verified: boolean; email: string; resetToken: string; message?: string }>;
   resetPassword: (email: string, newPassword: string, code?: string, token?: string) => Promise<void>;
   logout: () => void;
   refreshSession: () => Promise<User | null>;
@@ -252,12 +253,18 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       const res = await api.auth.verifyEmail({ email: cleanEmail, code: cleanCode });
       if (res.token && res.user) {
+        clearApiSessionCaches();
         safeStorage.setItem('hostel_ease_token', res.token, true);
         safeStorage.setJSON('hostel_ease_user', res.user, true);
         setActiveAuthToken(res.token);
         setToken(res.token);
         setUser(res.user);
         realtimeClient.connect(res.token);
+        if (res.welcomeNotification) {
+          window.dispatchEvent(new CustomEvent('hostel_ease_notification_updated', {
+            detail: { action: 'CREATED', notification: res.welcomeNotification }
+          }));
+        }
         return res.user;
       }
       throw new Error('Verification completed but user profile was not returned');
@@ -266,7 +273,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
-  const resendVerification = async (email: string): Promise<void> => {
+  const resendVerification = async (email: string): Promise<{ success: boolean; message: string; cooldownSeconds?: number }> => {
     const cleanEmail = (email || '').trim().toLowerCase();
     if (isSupabaseConfigured()) {
       try {
@@ -278,10 +285,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         console.warn('Supabase resend notice:', sbErr);
       }
     }
-    await api.auth.resendVerification({ email: cleanEmail });
+    return await api.auth.resendVerification({ email: cleanEmail });
   };
 
-  const forgotPassword = async (email: string): Promise<{ success: boolean; message: string; email?: string }> => {
+  const forgotPassword = async (email: string): Promise<{ success: boolean; message: string; email?: string; cooldownSeconds?: number }> => {
     const cleanEmail = (email || '').trim().toLowerCase();
     if (isSupabaseConfigured()) {
       try {
@@ -291,6 +298,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
     }
     return await api.auth.forgotPassword({ email: cleanEmail });
+  };
+
+  const verifyResetOtp = async (email: string, code: string): Promise<{ success: boolean; verified: boolean; email: string; resetToken: string; message?: string }> => {
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const cleanCode = (code || '').trim();
+    return await api.auth.verifyResetOtp({ email: cleanEmail, code: cleanCode });
   };
 
   const resetPassword = async (email: string, newPassword: string, code?: string, token?: string): Promise<void> => {
@@ -419,6 +432,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     verifyEmail,
     resendVerification,
     forgotPassword,
+    verifyResetOtp,
     resetPassword,
     logout,
     refreshSession,

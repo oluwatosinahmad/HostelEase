@@ -2002,7 +2002,17 @@ if (typeof window !== 'undefined') {
 export const api = {
   // Authentication & Session
   auth: {
-    async register(data: any): Promise<{ message: string; token: string; user: any; welcomeNotification?: any }> {
+    async register(data: any): Promise<{
+      success?: boolean;
+      message: string;
+      verificationRequired?: boolean;
+      email?: string;
+      expiresInSeconds?: number;
+      cooldownSeconds?: number;
+      token?: string;
+      user?: any;
+      welcomeNotification?: any;
+    }> {
       try {
         const res = await fetchUserDirectoryApi('/auth/register', {
           method: 'POST',
@@ -2012,7 +2022,7 @@ export const api = {
 
         if (res.ok) {
           const json = await res.json();
-          if (json.token && json.user) {
+          if (!json.verificationRequired && json.token && json.user) {
             safeStorage.setItem('hostel_ease_token', json.token, true);
             safeStorage.setJSON('hostel_ease_user', json.user, true);
             setActiveAuthToken(json.token);
@@ -2025,7 +2035,7 @@ export const api = {
           return json;
         }
 
-        // Real backend error responses (400, 401, 403, 409, 503)
+        // Real backend error responses (400, 401, 403, 409, 502, 503)
         const errData = await res.json().catch(() => ({}));
         const err: any = new Error(errData.message || errData.error || `Registration failed (HTTP ${res.status})`);
         err.code = errData.code || errData.error;
@@ -2035,7 +2045,7 @@ export const api = {
         err.email = errData.email;
         throw err;
       } catch (err: any) {
-        if (err.status === 409 || err.code === 'EMAIL_ALREADY_REGISTERED' || err.status === 403 || err.code === 'PUBLIC_ADMIN_REGISTRATION_FORBIDDEN' || err.status === 400 || err.code === 'INVALID_EMAIL' || err.status === 503 || err.code === 'PROFILE_INITIALIZATION_FAILED') {
+        if (err.status === 409 || err.code === 'EMAIL_ALREADY_REGISTERED' || err.status === 403 || err.code === 'PUBLIC_ADMIN_REGISTRATION_FORBIDDEN' || err.status === 400 || err.code === 'INVALID_EMAIL' || err.status === 502 || err.status === 503 || err.code === 'PROFILE_INITIALIZATION_FAILED') {
           throw err;
         }
 
@@ -2047,8 +2057,8 @@ export const api = {
       }
     },
 
-    async verifyEmail(data: { email: string; code: string }): Promise<{ success: boolean; message: string; token?: string; user?: any }> {
-      const res = await fetchWithCloudFailover('/auth/verify-email', {
+    async verifyEmail(data: { email: string; code: string }): Promise<{ success: boolean; message: string; token?: string; user?: any; welcomeNotification?: any }> {
+      const res = await fetchUserDirectoryApi('/auth/verify-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
@@ -2064,12 +2074,17 @@ export const api = {
         safeStorage.setItem('hostel_ease_token', json.token, true);
         safeStorage.setJSON('hostel_ease_user', json.user, true);
         setActiveAuthToken(json.token);
+        const existing = getLocalRegisteredUsers();
+        saveLocalRegisteredUsers([json.user, ...existing.filter(u => u.email?.toLowerCase() !== json.user.email?.toLowerCase())]);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('hostel_ease_user_registered', { detail: json.user }));
+        }
       }
       return json;
     },
 
-    async resendVerification(data: { email: string }): Promise<{ success: boolean; message: string }> {
-      const res = await fetchWithCloudFailover('/auth/resend-verification', {
+    async resendVerification(data: { email: string }): Promise<{ success: boolean; message: string; cooldownSeconds?: number; expiresInSeconds?: number }> {
+      const res = await fetchUserDirectoryApi('/auth/resend-verification', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
@@ -2085,8 +2100,8 @@ export const api = {
       return json;
     },
 
-    async forgotPassword(data: { email: string }): Promise<{ success: boolean; message: string; email?: string }> {
-      const res = await fetchWithCloudFailover('/auth/forgot-password', {
+    async forgotPassword(data: { email: string }): Promise<{ success: boolean; message: string; email?: string; cooldownSeconds?: number; expiresInSeconds?: number }> {
+      const res = await fetchUserDirectoryApi('/auth/forgot-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
@@ -2096,13 +2111,30 @@ export const api = {
         const err: any = new Error(json.message || json.error || 'Failed to initiate password recovery');
         err.code = json.error;
         err.status = res.status;
+        err.remainingSeconds = json.remainingSeconds;
+        throw err;
+      }
+      return json;
+    },
+
+    async verifyResetOtp(data: { email: string; code: string }): Promise<{ success: boolean; verified: boolean; email: string; resetToken: string; message?: string }> {
+      const res = await fetchUserDirectoryApi('/auth/verify-reset-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err: any = new Error(json.message || json.error || 'Invalid or expired verification code');
+        err.code = json.error;
+        err.status = res.status;
         throw err;
       }
       return json;
     },
 
     async resetPassword(data: { email: string; code?: string; token?: string; newPassword: string }): Promise<{ success: boolean; message: string }> {
-      const res = await fetchWithCloudFailover('/auth/reset-password', {
+      const res = await fetchUserDirectoryApi('/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)

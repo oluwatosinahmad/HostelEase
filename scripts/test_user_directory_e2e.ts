@@ -48,12 +48,21 @@ async function run() {
   };
 
   const store = createMemoryBlobStore();
+  const sentEmails: Array<{ type: string; to: string; otpCode: string; subject: string }> = [];
 
   const callFn = async (path: string, init?: RequestInit) => {
     const req = new Request(`https://hostele.netlify.app${path}`, init);
-    const res = await handleUserDirectoryRequest(req, store);
+    const res = await handleUserDirectoryRequest(req, store, async (payload) => {
+      sentEmails.push({ type: payload.type, to: payload.to, otpCode: payload.otpCode, subject: payload.subject });
+      return { success: true, provider: 'TEST_CAPTURE' };
+    });
     const json = await res.json().catch(() => ({}));
     return { status: res.status, json };
+  };
+
+  const getLatestOtpFor = (email: string) => {
+    const matching = sentEmails.filter((e) => e.to === email.toLowerCase());
+    return matching[matching.length - 1]?.otpCode || '';
   };
 
   // 1. Admin login & baseline directory check
@@ -72,10 +81,10 @@ async function run() {
   assert(baseDir.status === 200 && Array.isArray(baseDir.json.users) && baseDir.json.users.length > 0, `Baseline durable directory loads existing production users (${baseDir.json.users?.length})`);
   const baselineCount = baseDir.json.total;
 
-  // 2. Register new Student (Mobile / Desktop unified endpoint)
+  // 2. Register new Student (2-Step Email OTP Verification)
   const ts = Date.now();
   const studentEmail = `dir_student_${ts}@lautech.edu.ng`;
-  const studentReg = await callFn('/api/auth/register', {
+  const studentRegInit = await callFn('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -86,13 +95,22 @@ async function run() {
       role: 'STUDENT'
     })
   });
-  assert(studentReg.status === 201 && studentReg.json.user?.role === 'STUDENT', 'New Student registers successfully (HTTP 201, role=STUDENT)');
-  assert(!('passwordHash' in (studentReg.json.user || {})), 'Student register response never exposes passwordHash');
+  assert(studentRegInit.status === 200 && studentRegInit.json.verificationRequired === true, 'New Student registration triggers 6-digit email OTP verification (account not yet active)');
+  const studentOtp = getLatestOtpFor(studentEmail);
+  assert(/^\d{6}$/.test(studentOtp), 'Student receives cryptographically generated 6-digit OTP email');
+
+  const studentReg = await callFn('/api/auth/verify-email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: studentEmail, code: studentOtp })
+  });
+  assert(studentReg.status === 201 && studentReg.json.user?.role === 'STUDENT', 'New Student verifies OTP and activates account (HTTP 201, role=STUDENT)');
+  assert(!('passwordHash' in (studentReg.json.user || {})), 'Student verify response never exposes passwordHash');
   assert(store.raw.has(`profile/${studentReg.json.user.id}`), 'Student profile blob created durably');
 
-  // 3. Register new Agent (using AGENT role alias)
+  // 3. Register new Agent (using AGENT role alias + 2-Step Email OTP)
   const agentEmail = `dir_agent_${ts}@hostelease.ng`;
-  const agentReg = await callFn('/api/auth/register', {
+  const agentRegInit = await callFn('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -104,7 +122,14 @@ async function run() {
       providerDetails: { businessName: 'Okafor Premier Lodges' }
     })
   });
-  assert(agentReg.status === 201 && agentReg.json.user?.role === 'PROVIDER', 'New Agent registers successfully (HTTP 201, canonical role=PROVIDER)');
+  assert(agentRegInit.status === 200 && agentRegInit.json.verificationRequired === true, 'New Agent registration triggers 6-digit email OTP verification');
+  const agentOtp = getLatestOtpFor(agentEmail);
+  const agentReg = await callFn('/api/auth/verify-email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: agentEmail, code: agentOtp })
+  });
+  assert(agentReg.status === 201 && agentReg.json.user?.role === 'PROVIDER', 'New Agent verifies OTP and activates account (HTTP 201, canonical role=PROVIDER)');
   assert(agentReg.json.user?.businessName === 'Okafor Premier Lodges', 'Agent businessName saved on profile');
   assert(agentReg.json.user?.verificationStatus === 'PENDING', 'New Agent starts with verificationStatus=PENDING');
   assert(store.raw.has(`profile/${agentReg.json.user.id}`), 'Agent profile blob created durably');
@@ -147,10 +172,9 @@ async function run() {
   });
   assert(afterReloginDir.json.users.length === 1, 'Re-login does NOT create duplicate profile record');
 
-  // 6. Partial failure recovery test (profile write fails temporarily -> retry succeeds without duplicate)
+  // 6. Partial failure recovery test (profile write fails temporarily during verify -> retry succeeds without duplicate)
   const partialEmail = `dir_partial_${ts}@lautech.edu.ng`;
-  store.setFailProfileWrites(2); // Fails both initial attempt and automatic internal retry
-  const partialReg1 = await callFn('/api/auth/register', {
+  const partialInit = await callFn('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -159,6 +183,15 @@ async function run() {
       fullName: 'Toluwanimi Ade',
       role: 'STUDENT'
     })
+  });
+  assert(partialInit.status === 200 && partialInit.json.verificationRequired === true, 'Partial recovery test user receives OTP');
+  const partialOtp = getLatestOtpFor(partialEmail);
+
+  store.setFailProfileWrites(2); // Fails both initial attempt and automatic internal retry
+  const partialReg1 = await callFn('/api/auth/verify-email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: partialEmail, code: partialOtp })
   });
   assert(partialReg1.status === 503 && partialReg1.json.code === 'PROFILE_INITIALIZATION_FAILED', 'Partial profile failure returns HTTP 503 PROFILE_INITIALIZATION_FAILED (does NOT falsely report success)');
 

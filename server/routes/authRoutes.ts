@@ -37,12 +37,35 @@ function normalizeEmail(email: string): string {
   return (email || '').toLowerCase().trim();
 }
 
+const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_MAX_ATTEMPTS = 5;
+
 function hashOtp(code: string): string {
-  return crypto.createHash('sha256').update(code.trim()).digest('hex');
+  return crypto.createHash('sha256').update(String(code).trim()).digest('hex');
+}
+
+function safeHashEqual(hashA?: string | null, hashB?: string | null): boolean {
+  if (!hashA || !hashB) return false;
+  const bufA = Buffer.from(String(hashA), 'utf8');
+  const bufB = Buffer.from(String(hashB), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function generateSixDigitOtp(): string {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+function parseTimestampMs(ts?: string | null): number {
+  if (!ts) return 0;
+  const normalized = ts.includes('T') ? ts : ts.replace(' ', 'T') + 'Z';
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? 0 : parsed;
 }
 
 // =============================================================================
-// 1. REGISTER USER (Sends Real 6-Digit Email OTP Verification)
+// 1. REGISTER USER (Validates Details & Sends 6-Digit Email Verification OTP)
 // =============================================================================
 router.post('/register', async (req, res: Response) => {
   try {
@@ -95,10 +118,154 @@ router.post('/register', async (req, res: Response) => {
       });
     }
 
-    // New user registration flow: Immediately create account and issue session token (NO OTP REQUIRED)
-    const userId = `user-${crypto.randomUUID()}`;
     const passwordHash = bcrypt.hashSync(password, 10);
     const avatarUrl = req.body.avatarUrl || req.body.avatar_url || null;
+    const otpCode = generateSixDigitOtp();
+    const otpHash = hashOtp(otpCode);
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
+    const metadataJson = JSON.stringify({
+      providerDetails: providerDetails || null,
+      studentDetails: studentDetails || null
+    });
+
+    // Store pending verification record (account is NOT created until OTP is verified)
+    db.transaction(() => {
+      db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
+      db.prepare(`
+        INSERT INTO email_verifications (
+          id, email, otp_hash, role, full_name, password_hash, phone, avatar_url, metadata,
+          expires_at, attempts, resend_count, last_sent_at, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+      `).run(
+        `ver-${crypto.randomUUID()}`,
+        cleanEmail,
+        otpHash,
+        role,
+        fullName.trim(),
+        passwordHash,
+        phone?.trim() || null,
+        avatarUrl,
+        metadataJson,
+        expiresAt,
+        nowIso,
+        nowIso
+      );
+    })();
+
+    // Send 6-digit OTP email via configured email service (Resend / Brevo / SMTP)
+    const emailResult = await emailService.sendVerificationOTP(cleanEmail, otpCode, fullName.trim());
+    if (!emailResult.success) {
+      db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
+      return res.status(502).json({
+        error: 'EMAIL_DELIVERY_FAILED',
+        message: 'Unable to send verification email right now. Please try again in a moment.'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      verificationRequired: true,
+      email: cleanEmail,
+      expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+      cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+      message: 'We have sent a 6-digit verification code to your email address. Enter it within 5 minutes to activate your account.'
+    });
+  } catch (err: any) {
+    console.error('Registration error:', err);
+    return res.status(500).json({ 
+      error: 'REGISTRATION_FAILED',
+      message: err.message || 'Failed to complete registration. Please try again.' 
+    });
+  }
+});
+
+// =============================================================================
+// 2. VERIFY EMAIL (Verifies 6-Digit OTP, Creates & Activates Account, Single-Use)
+// =============================================================================
+router.post('/verify-email', (req, res: Response) => {
+  try {
+    const { email, code } = req.body;
+    if (!email || !code) {
+      return res.status(400).json({
+        error: 'MISSING_FIELDS',
+        message: 'Email address and 6-digit verification code are required.'
+      });
+    }
+
+    const cleanEmail = normalizeEmail(email);
+    const cleanCode = String(code).trim();
+
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return res.status(400).json({
+        error: 'INVALID_OTP_FORMAT',
+        message: 'Please enter the 6-digit numeric verification code sent to your email.'
+      });
+    }
+
+    const pending = db.prepare(`
+      SELECT * FROM email_verifications
+      WHERE LOWER(TRIM(email)) = ?
+      ORDER BY created_at DESC LIMIT 1
+    `).get(cleanEmail) as any;
+
+    if (!pending) {
+      return res.status(400).json({
+        error: 'VERIFICATION_NOT_FOUND',
+        message: 'No pending verification found for this email. Please sign up again or request a new code.'
+      });
+    }
+
+    if (parseTimestampMs(pending.expires_at) < Date.now()) {
+      db.prepare('DELETE FROM email_verifications WHERE id = ?').run(pending.id);
+      return res.status(400).json({
+        error: 'OTP_EXPIRED',
+        message: 'This verification code has expired (valid for 5 minutes). Please request a new code.'
+      });
+    }
+
+    if ((pending.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+      return res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: 'Too many incorrect verification attempts. Please request a new 6-digit code.'
+      });
+    }
+
+    if (!safeHashEqual(hashOtp(cleanCode), pending.otp_hash)) {
+      const nextAttempts = (pending.attempts || 0) + 1;
+      db.prepare('UPDATE email_verifications SET attempts = ? WHERE id = ?').run(nextAttempts, pending.id);
+      const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+      return res.status(400).json({
+        error: 'INVALID_OTP',
+        message: remaining > 0
+          ? `Incorrect verification code. You have ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+          : 'Too many incorrect verification attempts. Please request a new 6-digit code.'
+      });
+    }
+
+    // Re-check uniqueness right before creating user
+    const existingUser = db.prepare(`
+      SELECT id FROM users WHERE LOWER(TRIM(email)) = ?
+    `).get(cleanEmail) as any;
+
+    if (existingUser) {
+      db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
+      return res.status(409).json({
+        error: 'EMAIL_ALREADY_REGISTERED',
+        message: 'This email address is already registered. Please log in.'
+      });
+    }
+
+    let metadata: any = {};
+    try {
+      metadata = pending.metadata ? JSON.parse(pending.metadata) : {};
+    } catch {}
+
+    const studentDetails = metadata?.studentDetails || {};
+    const providerDetails = metadata?.providerDetails || {};
+    const role = pending.role === 'PROVIDER' ? 'PROVIDER' : 'STUDENT';
+    const userId = `user-${crypto.randomUUID()}`;
 
     let userRecord: any;
     let createdProfile: any = null;
@@ -110,11 +277,11 @@ router.post('/register', async (req, res: Response) => {
       `).run(
         userId,
         cleanEmail,
-        passwordHash,
-        fullName.trim(),
-        phone?.trim() || null,
+        pending.password_hash,
+        pending.full_name,
+        pending.phone || null,
         role,
-        avatarUrl,
+        pending.avatar_url || null,
         studentDetails?.department?.trim() || null,
         studentDetails?.level?.trim() || null,
         studentDetails?.matricNo?.trim() || studentDetails?.matricNumber?.trim() || null,
@@ -122,7 +289,7 @@ router.post('/register', async (req, res: Response) => {
       );
 
       const profileRes = ensureUserProfile(userId, role, {
-        fullName: fullName.trim(),
+        fullName: pending.full_name,
         department: studentDetails?.department,
         level: studentDetails?.level,
         matricNo: studentDetails?.matricNo || studentDetails?.matricNumber,
@@ -136,6 +303,9 @@ router.post('/register', async (req, res: Response) => {
       if (!createdProfile) {
         throw new Error('Failed to initialize user profile record');
       }
+
+      // Single-use: permanently delete verification record upon activation
+      db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
 
       userRecord = db.prepare(`
         SELECT id, email, full_name as fullName, phone, role, avatar_url as avatarUrl,
@@ -152,15 +322,10 @@ router.post('/register', async (req, res: Response) => {
           ? (createdProfile?.verification_status || 'PENDING')
           : 'VERIFIED';
         if (role === 'PROVIDER') {
-          userRecord.businessName = createdProfile?.business_name || providerDetails?.businessName?.trim() || `${fullName.trim()} Accommodations`;
+          userRecord.businessName = createdProfile?.business_name || providerDetails?.businessName?.trim() || `${pending.full_name} Accommodations`;
         }
       }
     })();
-
-    // Invalidate any stale pending verification records
-    try {
-      db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
-    } catch {}
 
     const token = generateToken(userRecord);
 
@@ -173,105 +338,189 @@ router.post('/register', async (req, res: Response) => {
 
     return res.status(201).json({
       success: true,
-      message: 'Account created successfully! Welcome to Hostel Ease.',
+      message: 'Email verified successfully! Your Hostel Ease account is now active.',
       token,
       user: userRecord
     });
   } catch (err: any) {
-    console.error('Registration error:', err);
-    return res.status(500).json({ 
-      error: 'REGISTRATION_FAILED',
-      message: err.message || 'Failed to complete registration. Please try again.' 
+    console.error('Email verification error:', err);
+    return res.status(500).json({
+      error: 'VERIFICATION_FAILED',
+      message: err.message || 'Failed to verify email. Please try again.'
     });
   }
 });
 
 // =============================================================================
-// 2. VERIFY EMAIL (Retired — Immediate Access Granted Without OTP)
+// 3. RESEND VERIFICATION OTP (60-Second Cooldown, Fresh 5-Minute Single-Use OTP)
 // =============================================================================
-router.post('/verify-email', (req, res: Response) => {
-  return res.status(200).json({
-    success: true,
-    message: 'Email verification is no longer required. You may log in directly.'
-  });
+router.post('/resend-verification', async (req, res: Response) => {
+  try {
+    const { email } = req.body;
+    if (!email || !isValidEmail(email)) {
+      return res.status(400).json({
+        error: 'INVALID_EMAIL',
+        message: 'Please provide a valid email address.'
+      });
+    }
+
+    const cleanEmail = normalizeEmail(email);
+
+    const existingUser = db.prepare('SELECT id FROM users WHERE LOWER(TRIM(email)) = ?').get(cleanEmail) as any;
+    if (existingUser) {
+      return res.status(409).json({
+        error: 'EMAIL_ALREADY_REGISTERED',
+        message: 'This email address is already verified and registered. Please log in.'
+      });
+    }
+
+    const pending = db.prepare(`
+      SELECT * FROM email_verifications
+      WHERE LOWER(TRIM(email)) = ?
+      ORDER BY created_at DESC LIMIT 1
+    `).get(cleanEmail) as any;
+
+    if (!pending) {
+      return res.status(404).json({
+        error: 'VERIFICATION_NOT_FOUND',
+        message: 'No pending registration found for this email. Please complete the sign-up form again.'
+      });
+    }
+
+    const lastSentMs = parseTimestampMs(pending.last_sent_at || pending.created_at);
+    const elapsedMs = Date.now() - lastSentMs;
+    if (lastSentMs > 0 && elapsedMs < OTP_COOLDOWN_MS) {
+      const remainingSeconds = Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000));
+      return res.status(429).json({
+        error: 'RESEND_COOLDOWN',
+        remainingSeconds,
+        message: `Please wait ${remainingSeconds} second${remainingSeconds === 1 ? '' : 's'} before requesting another code.`
+      });
+    }
+
+    const newOtp = generateSixDigitOtp();
+    const newOtpHash = hashOtp(newOtp);
+    const nowIso = new Date().toISOString();
+    const newExpiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
+
+    db.prepare(`
+      UPDATE email_verifications
+      SET otp_hash = ?, expires_at = ?, attempts = 0, resend_count = COALESCE(resend_count, 0) + 1, last_sent_at = ?
+      WHERE id = ?
+    `).run(newOtpHash, newExpiresAt, nowIso, pending.id);
+
+    const emailResult = await emailService.sendVerificationOTP(cleanEmail, newOtp, pending.full_name);
+    if (!emailResult.success) {
+      return res.status(502).json({
+        error: 'EMAIL_DELIVERY_FAILED',
+        message: 'Unable to send verification email right now. Please try again shortly.'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      email: cleanEmail,
+      cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+      expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+      message: 'A new 6-digit verification code has been sent to your email address.'
+    });
+  } catch (err: any) {
+    console.error('Resend verification error:', err);
+    return res.status(500).json({
+      error: 'RESEND_FAILED',
+      message: 'Failed to resend verification code. Please try again.'
+    });
+  }
 });
 
 // =============================================================================
-// 3. RESEND VERIFICATION (Retired — Email Verification Disabled)
-// =============================================================================
-router.post('/resend-verification', (req, res: Response) => {
-  return res.status(200).json({
-    success: true,
-    message: 'Email verification is no longer required. You may log in directly.'
-  });
-});
-
-// =============================================================================
-// 4. FORGOT PASSWORD (Initiates Recovery & Sends 6-Digit Code)
+// 4. FORGOT PASSWORD (Initiates Recovery & Sends 6-Digit OTP, 5-Min Expiry)
 // =============================================================================
 router.post('/forgot-password', async (req, res: Response) => {
   try {
     const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ error: 'Email address is required' });
+    if (!email || !isValidEmail(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
 
     const cleanEmail = normalizeEmail(email);
 
     // Look up user
     const user = db.prepare(`
-      SELECT id, full_name as fullName, email 
+      SELECT id, full_name as fullName, email, is_active as isActive
       FROM users 
       WHERE LOWER(TRIM(email)) = ?
     `).get(cleanEmail) as any;
 
-    // Security best practice: If user does not exist, do not reveal account non-existence
-    if (!user) {
+    // Security best practice: Do not reveal whether an account exists
+    if (!user || !user.isActive) {
       return res.status(200).json({
         success: true,
-        message: 'If an account exists with this email address, a password reset link has been sent.'
+        email: cleanEmail,
+        cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+        expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+        message: 'If an account exists with this email address, a 6-digit password reset code has been sent.'
       });
     }
 
-    // Rate-limiting: Check if a recovery request was issued < 60s ago
+    // Rate-limiting: Check if a recovery OTP was issued < 60s ago
     const recentReset = db.prepare(`
       SELECT created_at FROM password_resets 
-      WHERE user_id = ? AND datetime(created_at) > datetime('now', '-60 seconds')
+      WHERE user_id = ?
       ORDER BY created_at DESC LIMIT 1
     `).get(user.id) as any;
 
     if (recentReset) {
-      return res.status(429).json({
-        error: 'RECOVERY_RATE_LIMITED',
-        message: 'A recovery link was recently requested. Please check your spam folder or wait 60 seconds.'
-      });
+      const elapsedMs = Date.now() - parseTimestampMs(recentReset.created_at);
+      if (elapsedMs >= 0 && elapsedMs < OTP_COOLDOWN_MS) {
+        const remainingSeconds = Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000));
+        return res.status(429).json({
+          error: 'RECOVERY_RATE_LIMITED',
+          remainingSeconds,
+          message: `A reset code was recently requested. Please wait ${remainingSeconds} second${remainingSeconds === 1 ? '' : 's'} before requesting a new one.`
+        });
+      }
     }
 
-    const resetCode = crypto.randomInt(100000, 999999).toString();
+    const resetCode = generateSixDigitOtp();
     const resetToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = hashOtp(resetToken);
     const codeHash = hashOtp(resetCode);
-    const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString(); // 1 hour
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + OTP_EXPIRY_MS).toISOString(); // 5 minutes
 
-    db.prepare(`
-      INSERT INTO password_resets (id, user_id, email, token_hash, otp_code_hash, expires_at, used, attempts)
-      VALUES (?, ?, ?, ?, ?, ?, 0, 0)
-    `).run(
-      `pwd-${crypto.randomUUID()}`,
-      user.id,
-      cleanEmail,
-      tokenHash,
-      codeHash,
-      expiresAt
-    );
+    db.transaction(() => {
+      // Invalidate any previously issued unused reset OTPs for this user
+      db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0').run(user.id);
+      db.prepare(`
+        INSERT INTO password_resets (id, user_id, email, token_hash, otp_code_hash, expires_at, used, attempts, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)
+      `).run(
+        `pwd-${crypto.randomUUID()}`,
+        user.id,
+        cleanEmail,
+        tokenHash,
+        codeHash,
+        expiresAt,
+        nowIso
+      );
+    })();
 
-    // Send password recovery email with direct reset link
-    await emailService.sendPasswordResetEmail(cleanEmail, resetToken, user.fullName, resetCode);
+    // Send 6-digit OTP email via configured email service
+    const emailResult = await emailService.sendPasswordResetEmail(cleanEmail, resetToken, user.fullName, resetCode);
+    if (!emailResult.success) {
+      return res.status(502).json({
+        error: 'EMAIL_DELIVERY_FAILED',
+        message: 'Unable to send password reset email right now. Please try again shortly.'
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      message: 'A password reset link has been sent to your registered email address.',
-      email: cleanEmail
+      email: cleanEmail,
+      cooldownSeconds: Math.floor(OTP_COOLDOWN_MS / 1000),
+      expiresInSeconds: Math.floor(OTP_EXPIRY_MS / 1000),
+      message: 'If an account exists with this email address, a 6-digit password reset code has been sent.'
     });
   } catch (err: any) {
     console.error('Forgot password error:', err);
@@ -280,14 +529,97 @@ router.post('/forgot-password', async (req, res: Response) => {
 });
 
 // =============================================================================
-// 5. RESET PASSWORD (Validates Code/Token & Updates User Password)
+// 5A. VERIFY PASSWORD RESET OTP (Validates 6-Digit OTP Before Showing New Password Form)
+// =============================================================================
+router.post('/verify-reset-otp', (req, res: Response) => {
+  try {
+    const { email, code } = req.body;
+    if (!email || !code) {
+      return res.status(400).json({
+        error: 'MISSING_FIELDS',
+        message: 'Email address and 6-digit reset code are required.'
+      });
+    }
+
+    const cleanEmail = normalizeEmail(email);
+    const cleanCode = String(code).trim();
+
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return res.status(400).json({
+        error: 'INVALID_OTP_FORMAT',
+        message: 'Please enter the 6-digit numeric reset code sent to your email.'
+      });
+    }
+
+    const resetRecord = db.prepare(`
+      SELECT * FROM password_resets 
+      WHERE LOWER(TRIM(email)) = ? AND used = 0
+      ORDER BY created_at DESC LIMIT 1
+    `).get(cleanEmail) as any;
+
+    if (!resetRecord) {
+      return res.status(400).json({
+        error: 'INVALID_RESET_REQUEST',
+        message: 'No active password reset code found for this email. Please request a new code.'
+      });
+    }
+
+    if (parseTimestampMs(resetRecord.expires_at) < Date.now()) {
+      db.prepare('UPDATE password_resets SET used = 1 WHERE id = ?').run(resetRecord.id);
+      return res.status(400).json({
+        error: 'EXPIRED_RESET_REQUEST',
+        message: 'This password reset code has expired (valid for 5 minutes). Please request a new code.'
+      });
+    }
+
+    if ((resetRecord.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+      return res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: 'Too many incorrect attempts. Please request a new 6-digit reset code.'
+      });
+    }
+
+    if (!safeHashEqual(hashOtp(cleanCode), resetRecord.otp_code_hash)) {
+      const nextAttempts = (resetRecord.attempts || 0) + 1;
+      db.prepare('UPDATE password_resets SET attempts = ? WHERE id = ?').run(nextAttempts, resetRecord.id);
+      const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+      return res.status(400).json({
+        error: 'INVALID_CODE',
+        message: remaining > 0
+          ? `Incorrect reset code. You have ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+          : 'Too many incorrect attempts. Please request a new 6-digit reset code.'
+      });
+    }
+
+    // Rotate reset token for the subsequent password update step (remains bound to this 5-min record)
+    const verifiedResetToken = crypto.randomBytes(32).toString('hex');
+    db.prepare('UPDATE password_resets SET token_hash = ? WHERE id = ?').run(
+      hashOtp(verifiedResetToken),
+      resetRecord.id
+    );
+
+    return res.status(200).json({
+      success: true,
+      verified: true,
+      email: cleanEmail,
+      resetToken: verifiedResetToken,
+      message: 'Verification code confirmed. Please enter your new password.'
+    });
+  } catch (err: any) {
+    console.error('Verify reset OTP error:', err);
+    return res.status(500).json({ error: 'Failed to verify reset code. Please try again.' });
+  }
+});
+
+// =============================================================================
+// 5B. RESET PASSWORD (Validates Code/Token, Hashes with bcryptjs & Updates DB)
 // =============================================================================
 router.post('/reset-password', (req, res: Response) => {
   try {
     const { email, code, token, newPassword } = req.body;
 
     if (!email || (!code && !token) || !newPassword) {
-      return res.status(400).json({ error: 'Email, reset token, and new password are required' });
+      return res.status(400).json({ error: 'Email, verification code or token, and new password are required' });
     }
 
     if (newPassword.length < 6) {
@@ -305,37 +637,38 @@ router.post('/reset-password', (req, res: Response) => {
     if (!resetRecord) {
       return res.status(400).json({ 
         error: 'INVALID_RESET_REQUEST', 
-        message: 'No active password recovery request found for this email. Please request a new reset link.' 
+        message: 'No active password recovery request found for this email. Please request a new reset code.' 
       });
     }
 
-    if (new Date(resetRecord.expires_at).getTime() < Date.now()) {
+    if (parseTimestampMs(resetRecord.expires_at) < Date.now()) {
+      db.prepare('UPDATE password_resets SET used = 1 WHERE id = ?').run(resetRecord.id);
       return res.status(400).json({ 
         error: 'EXPIRED_RESET_REQUEST', 
-        message: 'Password reset link has expired. Please request a fresh reset link.' 
+        message: 'Password reset code has expired (valid for 5 minutes). Please request a fresh code.' 
       });
     }
 
-    if (resetRecord.attempts >= 5) {
-      return res.status(400).json({ 
+    if ((resetRecord.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+      return res.status(429).json({ 
         error: 'TOO_MANY_ATTEMPTS', 
-        message: 'Too many incorrect attempts. Please request a new recovery link.' 
+        message: 'Too many incorrect attempts. Please request a new recovery code.' 
       });
     }
 
-    // Validate either token or code
-    const codeMatch = code && hashOtp(String(code).trim()) === resetRecord.otp_code_hash;
-    const tokenMatch = token && hashOtp(String(token).trim()) === resetRecord.token_hash;
+    // Timing-safe validation of either verified resetToken or 6-digit OTP code
+    const codeMatch = Boolean(code) && safeHashEqual(hashOtp(String(code).trim()), resetRecord.otp_code_hash);
+    const tokenMatch = Boolean(token) && safeHashEqual(hashOtp(String(token).trim()), resetRecord.token_hash);
 
     if (!codeMatch && !tokenMatch) {
       db.prepare('UPDATE password_resets SET attempts = attempts + 1 WHERE id = ?').run(resetRecord.id);
       return res.status(400).json({ 
         error: 'INVALID_CODE', 
-        message: 'Invalid or expired password reset link. Please request a new reset link.' 
+        message: 'Invalid or expired password reset code. Please request a new code.' 
       });
     }
 
-    // Success: Update password in database
+    // Success: Hash password with bcryptjs and update database atomically
     const newPasswordHash = bcrypt.hashSync(newPassword, 10);
 
     db.transaction(() => {
@@ -345,7 +678,7 @@ router.post('/reset-password', (req, res: Response) => {
         WHERE id = ?
       `).run(newPasswordHash, resetRecord.user_id);
 
-      // Invalidate all reset requests for this user
+      // Strictly single-use: invalidate all reset requests for this user
       db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ?').run(resetRecord.user_id);
     })();
 

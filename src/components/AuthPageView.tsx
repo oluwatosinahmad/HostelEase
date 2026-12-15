@@ -41,7 +41,13 @@ const PRESET_AGENT_AVATARS = [
   { id: 'l-4', url: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?auto=format&fit=crop&w=300&q=80', label: 'Agent 4' }
 ];
 
-export type AuthPageMode = 'login' | 'signup' | 'forgot-password' | 'reset-password';
+export type AuthPageMode =
+  | 'login'
+  | 'signup'
+  | 'verify-email'
+  | 'forgot-password'
+  | 'verify-reset-otp'
+  | 'reset-password';
 
 interface AuthPageViewProps {
   initialMode?: AuthPageMode;
@@ -66,9 +72,9 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
   onNavigate,
   onSuccess
 }) => {
-  const { login, register, forgotPassword, resetPassword } = useAuth();
+  const { login, register, verifyEmail, resendVerification, forgotPassword, verifyResetOtp, resetPassword } = useAuth();
 
-  const [mode, setMode] = useState<AuthPageMode>(initialMode === 'verify-email' as any ? 'login' : initialMode);
+  const [mode, setMode] = useState<AuthPageMode>(initialMode);
   const [role, setRole] = useState<UserRole>(initialRole);
 
   // Common Form Fields
@@ -83,8 +89,15 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState<boolean>(false);
 
+  // Email Verification OTP States
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string>('');
+  const [otpCode, setOtpCode] = useState<string>('');
+  const [resendCooldown, setResendCooldown] = useState<number>(0);
+
   // Password Recovery States
   const [recoveryEmail, setRecoveryEmail] = useState<string>('');
+  const [resetOtpCode, setResetOtpCode] = useState<string>('');
+  const [resetResendCooldown, setResetResendCooldown] = useState<number>(0);
   const [resetToken, setResetToken] = useState<string>('');
   const [resetCode, setResetCode] = useState<string>('');
   const [newPassword, setNewPassword] = useState<string>('');
@@ -98,6 +111,23 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
   const [accessRestricted, setAccessRestricted] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // 60-second resend cooldown timers
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
+
+  useEffect(() => {
+    if (resetResendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResetResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resetResendCooldown]);
+
   // Read URL query params on mount for email or reset token
   useEffect(() => {
     try {
@@ -108,6 +138,7 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
       if (paramEmail) {
         setEmail(paramEmail);
         setRecoveryEmail(paramEmail);
+        setPendingVerifyEmail(paramEmail);
       }
       if (paramToken) {
         setResetToken(paramToken);
@@ -121,7 +152,7 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
   }, []);
 
   useEffect(() => {
-    setMode(initialMode === 'verify-email' as any ? 'login' : initialMode);
+    setMode(initialMode);
     setRole(initialRole);
     setError(null);
     setInfoMessage(null);
@@ -215,7 +246,7 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
     }
   };
 
-  // 2. Submit Sign-Up Flow (Immediate Registration without OTP)
+  // 2. Submit Sign-Up Flow (Triggers 6-Digit Email Verification OTP)
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
@@ -255,6 +286,15 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
 
       setSubmitting(false);
 
+      if (res.verificationRequired) {
+        setPendingVerifyEmail(res.email || cleanEmail);
+        setOtpCode('');
+        setResendCooldown(res.cooldownSeconds || 60);
+        setInfoMessage(res.message || `We sent a 6-digit verification code to ${maskEmail(cleanEmail)}. Enter it within 5 minutes to activate your account.`);
+        setMode('verify-email');
+        return;
+      }
+
       if (res.user) {
         if (onSuccess) onSuccess(res.user);
         onNavigate(getDefaultPortalViewForUser(res.user));
@@ -269,7 +309,54 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
     }
   };
 
-  // 3. Submit Forgot Password Request (Sends Direct Reset Link)
+  // 2B. Verify Sign-Up Email OTP & Activate Account
+  const handleVerifyEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setError(null);
+    setInfoMessage(null);
+
+    const cleanCode = otpCode.replace(/\D/g, '').trim();
+    if (cleanCode.length !== 6) {
+      setError('Please enter the 6-digit verification code sent to your email.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const verifiedUser = await verifyEmail(pendingVerifyEmail || email.trim().toLowerCase(), cleanCode);
+      setSubmitting(false);
+      if (onSuccess) onSuccess(verifiedUser);
+      onNavigate(getDefaultPortalViewForUser(verifiedUser));
+    } catch (err: any) {
+      setSubmitting(false);
+      setError(err.message || 'Invalid or expired verification code. Please try again.');
+    }
+  };
+
+  // 2C. Resend Sign-Up Email OTP (60s Cooldown)
+  const handleResendVerification = async () => {
+    if (submitting || resendCooldown > 0) return;
+    setError(null);
+    setInfoMessage(null);
+    setSubmitting(true);
+
+    try {
+      const res = await resendVerification(pendingVerifyEmail || email.trim().toLowerCase());
+      setSubmitting(false);
+      setResendCooldown(res.cooldownSeconds || 60);
+      setOtpCode('');
+      setInfoMessage(res.message || 'A fresh 6-digit verification code has been sent to your email.');
+    } catch (err: any) {
+      setSubmitting(false);
+      if (err.remainingSeconds) {
+        setResendCooldown(err.remainingSeconds);
+      }
+      setError(err.message || 'Failed to resend verification code. Please try again.');
+    }
+  };
+
+  // 3. Submit Forgot Password Request (Sends 6-Digit Reset OTP)
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
@@ -285,16 +372,74 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
     setSubmitting(true);
 
     try {
-      await forgotPassword(cleanEmail);
+      const res = await forgotPassword(cleanEmail);
       setSubmitting(false);
-      setInfoMessage('If an account exists with this email address, a secure password reset link has been sent. Please check your inbox and spam folder.');
+      setRecoveryEmail(cleanEmail);
+      setResetOtpCode('');
+      setResetResendCooldown(res.cooldownSeconds || 60);
+      setInfoMessage(res.message || 'If an account exists with this email address, a 6-digit password reset code has been sent. Please enter it within 5 minutes.');
+      setMode('verify-reset-otp');
     } catch (err: any) {
       setSubmitting(false);
-      setError(err.message || 'Failed to send recovery link. Please try again.');
+      if (err.remainingSeconds) {
+        setResetResendCooldown(err.remainingSeconds);
+      }
+      setError(err.message || 'Failed to send password reset code. Please try again.');
     }
   };
 
-  // 4. Submit Password Reset (Direct Link / Token Update)
+  // 3B. Verify Password Reset 6-Digit OTP
+  const handleVerifyResetOtpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setError(null);
+    setInfoMessage(null);
+
+    const cleanCode = resetOtpCode.replace(/\D/g, '').trim();
+    if (cleanCode.length !== 6) {
+      setError('Please enter the 6-digit reset code sent to your email.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await verifyResetOtp(recoveryEmail.trim().toLowerCase(), cleanCode);
+      setSubmitting(false);
+      setResetToken(res.resetToken);
+      setResetCode(cleanCode);
+      setNewPassword('');
+      setConfirmPassword('');
+      setInfoMessage('Verification code confirmed! Please create your new password.');
+      setMode('reset-password');
+    } catch (err: any) {
+      setSubmitting(false);
+      setError(err.message || 'Invalid or expired reset code. Please try again.');
+    }
+  };
+
+  // 3C. Resend Password Reset OTP (60s Cooldown)
+  const handleResendResetOtp = async () => {
+    if (submitting || resetResendCooldown > 0) return;
+    setError(null);
+    setInfoMessage(null);
+    setSubmitting(true);
+
+    try {
+      const res = await forgotPassword(recoveryEmail.trim().toLowerCase());
+      setSubmitting(false);
+      setResetResendCooldown(res.cooldownSeconds || 60);
+      setResetOtpCode('');
+      setInfoMessage(res.message || 'A fresh 6-digit reset code has been sent to your email.');
+    } catch (err: any) {
+      setSubmitting(false);
+      if (err.remainingSeconds) {
+        setResetResendCooldown(err.remainingSeconds);
+      }
+      setError(err.message || 'Failed to resend reset code. Please try again.');
+    }
+  };
+
+  // 4. Submit Password Reset (After Verified OTP / Token)
   const handleResetPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
@@ -302,7 +447,7 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
     setInfoMessage(null);
 
     if (!resetToken && !resetCode) {
-      setError('Password reset token is missing. Please click the reset link sent to your email.');
+      setError('Please verify your 6-digit reset code first.');
       return;
     }
 
@@ -322,12 +467,16 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
       await resetPassword(recoveryEmail.trim().toLowerCase(), newPassword, resetCode.trim() || undefined, resetToken.trim() || undefined);
       setSubmitting(false);
       setResetSuccessMessage('Your password has been successfully reset! You can now log in with your new password.');
+      setEmail(recoveryEmail.trim().toLowerCase());
       setPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      setResetToken('');
+      setResetCode('');
+      setResetOtpCode('');
     } catch (err: any) {
       setSubmitting(false);
-      setError(err.message || 'Failed to reset password. Please request a fresh reset link.');
+      setError(err.message || 'Failed to reset password. Please request a fresh verification code.');
     }
   };
 
@@ -341,8 +490,10 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
             <RefreshCw className="w-8 h-8 text-emerald-600 dark:text-emerald-400 animate-spin" />
             <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
               {mode === 'login' ? 'Authenticating credentials...' : 
-               mode === 'signup' ? 'Creating your account...' : 
-               mode === 'forgot-password' ? 'Sending reset link...' : 'Updating password...'}
+               mode === 'signup' ? 'Sending verification code...' : 
+               mode === 'verify-email' ? 'Verifying email code...' :
+               mode === 'forgot-password' ? 'Sending reset code...' :
+               mode === 'verify-reset-otp' ? 'Verifying reset code...' : 'Updating password...'}
             </p>
           </div>
         )}
@@ -820,7 +971,85 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
               )}
 
               {/* ========================================================================= */}
-              {/* FLOW 3: FORGOT PASSWORD (Link Based) */}
+              {/* FLOW 2B: EMAIL VERIFICATION (6-Digit OTP Screen) */}
+              {/* ========================================================================= */}
+              {mode === 'verify-email' && (
+                <div className="space-y-4">
+                  <div className="text-center space-y-1.5">
+                    <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto shadow-inner border border-emerald-200 dark:border-emerald-800">
+                      <Mail className="w-6 h-6" />
+                    </div>
+                    <h3 className="text-base font-black text-slate-900 dark:text-white">Verify Your Email</h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
+                      Enter the 6-digit verification code sent to{' '}
+                      <span className="font-bold text-slate-700 dark:text-slate-200">
+                        {maskEmail(pendingVerifyEmail || email)}
+                      </span>
+                      . Code expires in 5 minutes.
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleVerifyEmailSubmit} className="space-y-3.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase mb-1 text-center">
+                        6-Digit Verification Code
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        required
+                        value={otpCode}
+                        onChange={(e) => {
+                          setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                          setError(null);
+                        }}
+                        placeholder="000000"
+                        className="w-full text-center font-mono text-2xl font-black tracking-[0.45em] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-slate-900 dark:text-white placeholder:text-slate-300 dark:placeholder:text-slate-600 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting || otpCode.length !== 6}
+                      className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-md shadow-emerald-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>{submitting ? 'Verifying...' : 'Verify & Activate Account'}</span>
+                    </button>
+                  </form>
+
+                  <div className="text-center space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Didn&apos;t receive the code? Check your spam folder or{' '}
+                      <button
+                        type="button"
+                        disabled={submitting || resendCooldown > 0}
+                        onClick={handleResendVerification}
+                        className="font-bold text-emerald-600 dark:text-emerald-400 hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend OTP'}
+                      </button>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('signup');
+                        setError(null);
+                        setInfoMessage(null);
+                      }}
+                      className="text-xs font-bold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white flex items-center justify-center gap-1.5 mx-auto cursor-pointer"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Back to Sign Up</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* ========================================================================= */}
+              {/* FLOW 3: FORGOT PASSWORD (6-Digit Email OTP Recovery) */}
               {/* ========================================================================= */}
               {mode === 'forgot-password' && (
                 <div className="space-y-4">
@@ -830,7 +1059,7 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
                     </div>
                     <h3 className="text-base font-black text-slate-900 dark:text-white">Recover Password</h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
-                      Enter your registered email address and we'll send you a secure password reset link.
+                      Enter your registered email address and we&apos;ll send you a 6-digit verification code to reset your password.
                     </p>
                   </div>
 
@@ -858,14 +1087,14 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
                       className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Send className="w-4 h-4" />
-                      <span>{submitting ? 'Sending link...' : 'Send Password Reset Link'}</span>
+                      <span>{submitting ? 'Sending code...' : 'Send 6-Digit Reset Code'}</span>
                     </button>
                   </form>
 
                   <div className="text-center pt-2 border-t border-slate-100 dark:border-slate-800">
                     <button
                       type="button"
-                      onClick={() => { setMode('login'); setError(null); }}
+                      onClick={() => { setMode('login'); setError(null); setInfoMessage(null); }}
                       className="text-xs font-bold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white flex items-center justify-center gap-1.5 mx-auto cursor-pointer"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />
@@ -876,7 +1105,81 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
               )}
 
               {/* ========================================================================= */}
-              {/* FLOW 4: RESET PASSWORD (Direct Link / Token Based) */}
+              {/* FLOW 3B: VERIFY PASSWORD RESET OTP (6-Digit Code Screen) */}
+              {/* ========================================================================= */}
+              {mode === 'verify-reset-otp' && (
+                <div className="space-y-4">
+                  <div className="text-center space-y-1.5">
+                    <div className="w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto shadow-inner border border-amber-200 dark:border-amber-800">
+                      <KeyRound className="w-6 h-6" />
+                    </div>
+                    <h3 className="text-base font-black text-slate-900 dark:text-white">Enter Reset Code</h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
+                      Enter the 6-digit password reset code sent to{' '}
+                      <span className="font-bold text-slate-700 dark:text-slate-200">
+                        {maskEmail(recoveryEmail)}
+                      </span>
+                      . Code expires in 5 minutes.
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleVerifyResetOtpSubmit} className="space-y-3.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase mb-1 text-center">
+                        6-Digit Reset Code
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        required
+                        value={resetOtpCode}
+                        onChange={(e) => {
+                          setResetOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                          setError(null);
+                        }}
+                        placeholder="000000"
+                        className="w-full text-center font-mono text-2xl font-black tracking-[0.45em] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-slate-900 dark:text-white placeholder:text-slate-300 dark:placeholder:text-slate-600 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting || resetOtpCode.length !== 6}
+                      className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>{submitting ? 'Verifying code...' : 'Verify Reset Code'}</span>
+                    </button>
+                  </form>
+
+                  <div className="text-center space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Didn&apos;t receive the code?{' '}
+                      <button
+                        type="button"
+                        disabled={submitting || resetResendCooldown > 0}
+                        onClick={handleResendResetOtp}
+                        className="font-bold text-emerald-600 dark:text-emerald-400 hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        {resetResendCooldown > 0 ? `Resend in ${resetResendCooldown}s` : 'Resend Code'}
+                      </button>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => { setMode('forgot-password'); setError(null); setInfoMessage(null); }}
+                      className="text-xs font-bold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white flex items-center justify-center gap-1.5 mx-auto cursor-pointer"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Use a different email</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* ========================================================================= */}
+              {/* FLOW 4: RESET PASSWORD (New Password Form After OTP Verification) */}
               {/* ========================================================================= */}
               {mode === 'reset-password' && (
                 <div className="space-y-4">
@@ -909,16 +1212,16 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
                       <div className="w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto border border-amber-200 dark:border-amber-800">
                         <KeyRound className="w-6 h-6" />
                       </div>
-                      <h3 className="text-base font-black text-slate-900 dark:text-white">Reset Link Required</h3>
+                      <h3 className="text-base font-black text-slate-900 dark:text-white">Verification Code Required</h3>
                       <p className="text-xs text-slate-600 dark:text-slate-400">
-                        Please use the password reset link sent to your email to set a new password.
+                        Please verify the 6-digit password reset code sent to your email before setting a new password.
                       </p>
                       <button
                         type="button"
                         onClick={() => { setMode('forgot-password'); setError(null); }}
                         className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition-all cursor-pointer"
                       >
-                        Request Password Reset Link
+                        Request Password Reset Code
                       </button>
                     </div>
                   ) : (
