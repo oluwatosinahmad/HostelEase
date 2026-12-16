@@ -309,7 +309,9 @@ async function defaultDispatchOtpEmail(payload: {
   const brevoKey = (process.env.BREVO_API_KEY || '').trim();
   if (!isPlaceholderKey(brevoKey)) {
     try {
-      const rawFrom = resolveNetlifyFromEmail();
+      const rawFrom =
+        (process.env.BREVO_FROM_EMAIL || '').trim() ||
+        resolveNetlifyFromEmail();
       const match = rawFrom.match(/^(.*?)<([^>]+)>$/);
       const senderName = match ? match[1].trim().replace(/^"|"$/g, '') || 'Hostel Ease' : 'Hostel Ease';
       const senderEmail = match ? match[2].trim() : rawFrom.trim();

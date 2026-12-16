@@ -224,7 +224,9 @@ class EmailService {
     const apiKey = (process.env.BREVO_API_KEY || '').trim();
     if (isPlaceholderValue(apiKey)) return null;
 
-    const rawFrom = this.resolveFromEmail();
+    const rawFrom =
+      (process.env.BREVO_FROM_EMAIL || '').trim() ||
+      this.resolveFromEmail();
     const match = rawFrom.match(/^(.*?)<([^>]+)>$/);
     const senderName = match ? match[1].trim().replace(/^"|"$/g, '') || 'Hostel Ease' : 'Hostel Ease';
     const senderEmail = match ? match[2].trim() : rawFrom.trim();
