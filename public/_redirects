@@ -1,6 +1,8 @@
 # Netlify Production Routing Rules
-# Durable Authentication & Admin User Directory (Netlify Functions + Netlify Blobs)
+# Durable Authentication, Messaging, Presence & Admin User Directory (Netlify Functions + Netlify Blobs)
 /api/auth/*            /.netlify/functions/user-directory/api/auth/:splat            200!
+/api/messages/*        /.netlify/functions/user-directory/api/messages/:splat        200!
+/api/presence/*        /.netlify/functions/user-directory/api/presence/:splat        200!
 /api/student/profile   /.netlify/functions/user-directory/api/student/profile        200!
 /api/admin/users       /.netlify/functions/user-directory/api/admin/users            200!
 /api/admin/users/*     /.netlify/functions/user-directory/api/admin/users/:splat     200!

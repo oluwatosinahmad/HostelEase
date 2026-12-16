@@ -122,6 +122,8 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   const [activeFilterTab, setActiveFilterTab] = useState<'all' | 'unread'>('all');
   const [conversationsError, setConversationsError] = useState<boolean>(false);
   const [activeThreadError, setActiveThreadError] = useState<boolean>(false);
+  const [activeThreadErrorMessage, setActiveThreadErrorMessage] = useState<string | null>(null);
+  const failedPropertyTargetRef = useRef<{ propertyId: string; studentId?: string; propertyData?: Property } | null>(null);
 
   // Advanced Snapchat / iMessage Features
   const [isTyping, setIsTyping] = useState<boolean>(false);
@@ -459,15 +461,22 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
       if (res && res.conversation) {
         setActiveDetail(res);
         setActiveThreadError(false);
+        setActiveThreadErrorMessage(null);
+        failedPropertyTargetRef.current = null;
         setTimeout(() => scrollToBottom('auto'), 50);
         setTimeout(() => inputRef.current?.focus(), 100);
       }
 
       // Re-confirm conversation unread badge cleared in local list
       setConversations(prev => prev.map(c => c.id === convId ? { ...c, unreadCount: 0 } : c));
-    } catch (err) {
+    } catch (err: any) {
       console.error('[MessagingCenter] Failed to load conversation messages:', err);
       setActiveThreadError(true);
+      setActiveThreadErrorMessage(
+        err?.status === 403
+          ? 'You do not have permission to view this conversation.'
+          : err?.message || "We couldn't load this conversation right now. Please check your connection and try again."
+      );
     } finally {
       setMessagesLoading(false);
       setTimeout(() => inputRef.current?.focus(), 100);
@@ -480,6 +489,11 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     if (!user) return;
     const cleanPropId = propertyId.trim();
 
+    // Prevent duplicate concurrent resolution for the same property
+    if (resolvingPropertyRef.current === cleanPropId) {
+      return;
+    }
+
     // Look up hostel and agent information immediately
     const propertyInfo = initialPropData || initialProperty ||
       availableHostels.find(p => p.id === cleanPropId || (p as any).slug === cleanPropId) ||
@@ -488,6 +502,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     // 1. Check if we already have this conversation loaded in memory list
     const existingConv = conversations.find(c => c.propertyId === cleanPropId && (!studentId || c.studentId === studentId));
     if (existingConv) {
+      failedPropertyTargetRef.current = null;
       setActiveConversationId(existingConv.id);
       await selectAndLoadConversation(existingConv.id, true, existingConv);
       resolvingPropertyRef.current = null;
@@ -501,10 +516,8 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     setResolvingPropertyId(cleanPropId);
     setMessagesLoading(true);
     setActiveThreadError(false);
-
-    // Immediately initialize activeDetail optimistically so the chat screen opens in 0ms!
-    const targetConvId = `conv_${user.id}_${cleanPropId}`;
-    setActiveConversationId(targetConvId);
+    setActiveThreadErrorMessage(null);
+    failedPropertyTargetRef.current = null;
 
     const pTitle = propertyInfo?.title || 'Hostel Accommodation';
     const pAddress = propertyInfo?.address || 'LAUTECH Area, Ogbomoso';
@@ -514,119 +527,108 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     const pAgentAvatar = (propertyInfo?.provider as any)?.avatarUrl || pCover;
     const pRent = propertyInfo?.priceSummary?.rentAmount || 0;
     const pTotal = propertyInfo?.priceSummary?.totalMandatoryCost || pRent;
-    const pAgentId = (propertyInfo as any)?.providerId || (propertyInfo?.provider as any)?.id || 'user-provider-default';
-
-    setActiveDetail({
-      conversation: {
-        id: targetConvId,
-        property: {
-          id: cleanPropId,
-          title: pTitle,
-          address: pAddress,
-          areaName: pArea,
-          propertyType: (propertyInfo?.propertyType as any) || 'SELF_CONTAIN',
-          distanceFromCampusKm: propertyInfo?.distanceFromCampusKm || 0.5,
-          rentAmount: pRent,
-          totalMandatoryCost: pTotal,
-          coverImage: pCover
-        },
-        student: {
-          id: user.id,
-          name: user.fullName || 'Student',
-          avatarUrl: user.avatarUrl || null,
-          isOnline: true,
-          lastSeenAt: new Date().toISOString()
-        },
-        provider: {
-          id: pAgentId,
-          name: pAgentName,
-          avatarUrl: pAgentAvatar,
-          isOnline: false,
-          lastSeenAt: null
-        },
-        status: 'ACTIVE',
-        createdAt: new Date().toISOString()
-      },
-      messages: [],
-      typingUser: null
-    });
-
-    // Auto-focus input box immediately so user can type
-    setTimeout(() => {
-      inputRef.current?.focus();
-    }, 100);
+    const pAgentId = (propertyInfo as any)?.providerId || (propertyInfo?.provider as any)?.id || '';
 
     try {
-      // 2. Resolve or create on backend (single source of truth with deduplication)
+      // 2. Resolve or create on backend (single source of truth with trusted property -> agent ownership)
       const res = await api.messages.startConversation(cleanPropId, undefined, studentId, propertyInfo);
-      if (res && res.conversationId) {
-        const finalConvId = res.conversationId;
-        setActiveConversationId(finalConvId);
-
-        // Update activeDetail from server returned conversation
-        if (res.conversation) {
-          const c = res.conversation;
-          setActiveDetail(prev => ({
-            conversation: {
-              id: finalConvId,
-              property: {
-                id: c.propertyId || cleanPropId,
-                title: c.propertyTitle || pTitle,
-                address: c.propertyAddress || pAddress,
-                areaName: c.areaName || pArea,
-                propertyType: 'SELF_CONTAIN',
-                distanceFromCampusKm: propertyInfo?.distanceFromCampusKm || 0.5,
-                rentAmount: pRent,
-                totalMandatoryCost: pTotal,
-                coverImage: c.propertyCoverImage || c.avatarUrl || pCover
-              },
-              student: {
-                id: c.studentId || user.id,
-                name: (c as any).studentName || user.fullName || 'Student',
-                avatarUrl: user.avatarUrl || null,
-                isOnline: Boolean(c.isOnline),
-                lastSeenAt: c.lastSeenAt || null
-              },
-              provider: {
-                id: c.providerId || pAgentId,
-                name: c.providerName || pAgentName,
-                avatarUrl: c.avatarUrl || (c as any).providerAvatarUrl || pAgentAvatar,
-                isOnline: Boolean(c.isOnline),
-                lastSeenAt: c.lastSeenAt || null
-              },
-              status: c.status || 'ACTIVE',
-              createdAt: c.createdAt || new Date().toISOString()
-            },
-            messages: prev?.messages || [],
-            typingUser: null
-          }));
-        }
-
-        // 3. Concurrently load full message history
-        try {
-          const detailRes = await api.messages.getConversation(finalConvId);
-          if (detailRes && detailRes.messages) {
-            setActiveDetail(detailRes);
-            setTimeout(() => scrollToBottom('auto'), 50);
-          }
-        } catch (detailErr) {
-          console.warn('[MessagingCenter] Could not load message history:', detailErr);
-        }
-
-        // 4. Update conversations list in background so sidebar stays in sync
-        api.messages.getConversations().then(listRes => {
-          if (listRes?.conversations) {
-            setConversations(listRes.conversations);
-          }
-          setLoading(false);
-        }).catch(() => {
-          setLoading(false);
-        });
+      if (!res || !res.conversationId) {
+        throw new Error('Server did not return a valid conversation ID.');
       }
-    } catch (err: any) {
-      console.warn('[MessagingCenter] Background startConversation note:', err);
-      // Keep optimistic activeDetail active so user is never stranded on empty view
+
+      const finalConvId = res.conversationId;
+      setActiveConversationId(finalConvId);
       setActiveThreadError(false);
+      setActiveThreadErrorMessage(null);
+      failedPropertyTargetRef.current = null;
+
+      // Immediately reflect server-confirmed conversation in sidebar list (prevents false "No Conversations Found")
+      if (res.conversation) {
+        const c = res.conversation;
+        setConversations(prev => {
+          const withoutDup = prev.filter(item => item.id !== finalConvId);
+          return [c, ...withoutDup];
+        });
+        setConversationsError(false);
+
+        setActiveDetail(prev => ({
+          conversation: {
+            id: finalConvId,
+            property: {
+              id: c.propertyId || cleanPropId,
+              title: c.propertyTitle || pTitle,
+              address: c.propertyAddress || pAddress,
+              areaName: c.areaName || pArea,
+              propertyType: 'SELF_CONTAIN',
+              distanceFromCampusKm: propertyInfo?.distanceFromCampusKm || 0.5,
+              rentAmount: pRent,
+              totalMandatoryCost: pTotal,
+              coverImage: c.propertyCoverImage || c.avatarUrl || pCover
+            },
+            student: {
+              id: c.studentId || user.id,
+              name: (c as any).studentName || user.fullName || 'Student',
+              avatarUrl: user.avatarUrl || null,
+              isOnline: Boolean(c.isOnline),
+              lastSeenAt: c.lastSeenAt || null
+            },
+            provider: {
+              id: c.providerId || pAgentId,
+              name: c.providerName || pAgentName,
+              avatarUrl: c.avatarUrl || (c as any).providerAvatarUrl || pAgentAvatar,
+              isOnline: Boolean(c.isOnline),
+              lastSeenAt: c.lastSeenAt || null
+            },
+            status: c.status || 'ACTIVE',
+            createdAt: c.createdAt || new Date().toISOString()
+          },
+          messages: prev?.conversation?.id === finalConvId ? (prev.messages || []) : [],
+          typingUser: null
+        }));
+      }
+
+      // 3. Load full persisted message history from backend
+      const detailRes = await api.messages.getConversation(finalConvId);
+      if (detailRes && detailRes.conversation) {
+        setActiveDetail(detailRes);
+        setTimeout(() => scrollToBottom('auto'), 50);
+      }
+
+      // 4. Sync full authorized conversations list in sidebar
+      api.messages.getConversations().then(listRes => {
+        if (listRes?.conversations) {
+          setConversations(listRes.conversations);
+          setConversationsError(false);
+        }
+        setLoading(false);
+      }).catch(() => {
+        setLoading(false);
+      });
+    } catch (err: any) {
+      console.error('[MessagingCenter] Failed to open property conversation:', err);
+      failedPropertyTargetRef.current = {
+        propertyId: cleanPropId,
+        studentId,
+        propertyData: propertyInfo
+      };
+      setActiveDetail(null);
+      setActiveThreadError(true);
+      setActiveThreadErrorMessage(
+        err?.status === 401
+          ? 'Your session has expired. Please log in again to message this agent.'
+          : err?.status === 403
+            ? err?.message || 'You are not authorized to open this conversation.'
+            : err?.message || "We couldn't load this conversation right now. Please check your connection and try again."
+      );
+      // Also refresh sidebar so genuine error vs empty state is accurate
+      api.messages.getConversations().then(listRes => {
+        if (listRes?.conversations) {
+          setConversations(listRes.conversations);
+          setConversationsError(false);
+        }
+      }).catch(() => {
+        setConversationsError(true);
+      });
     } finally {
       resolvingPropertyRef.current = null;
       setResolvingPropertyId(null);
@@ -636,14 +638,18 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     }
   };
 
-  // Reset all conversation state ONLY when authenticated user ID actually changes (Strict Session Isolation)
+  // Reset all conversation state when user logs out or switches accounts (Strict Session Isolation)
   useEffect(() => {
-    if (prevUserIdRef.current && prevUserIdRef.current !== user?.id) {
+    if (!user || (prevUserIdRef.current && prevUserIdRef.current !== user.id)) {
       setConversations([]);
       setActiveConversationId(null);
       setActiveDetail(null);
       setResolvingPropertyId(null);
+      setConversationsError(false);
+      setActiveThreadError(false);
+      setActiveThreadErrorMessage(null);
       resolvingPropertyRef.current = null;
+      failedPropertyTargetRef.current = null;
     }
     prevUserIdRef.current = user?.id || null;
   }, [user?.id]);
@@ -883,33 +889,14 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     setSending(true);
 
     try {
-      let res: any;
-      try {
-        res = await api.messages.sendMessage(activeConversationId, text, 'TEXT', Object.keys(meta).length > 0 ? meta : undefined);
-      } catch (sendErr: any) {
-        // Fallback: If conversation has not been registered on backend yet, start it with this message
-        if (activeDetail?.conversation?.property?.id) {
-          const started = await api.messages.startConversation(activeDetail.conversation.property.id, text);
-          if (started && started.conversationId) {
-            setActiveConversationId(started.conversationId);
-            res = {
-              message: {
-                id: `msg-${Date.now()}`,
-                conversationId: started.conversationId,
-                senderId: user?.id || 'me',
-                senderRole: isStudent ? 'STUDENT' : 'PROVIDER',
-                messageType: 'TEXT',
-                content: text,
-                isRead: false,
-                createdAt: new Date().toISOString()
-              }
-            };
-          } else {
-            throw sendErr;
-          }
-        } else {
-          throw sendErr;
-        }
+      const res: any = await api.messages.sendMessage(
+        activeConversationId,
+        text,
+        'TEXT',
+        Object.keys(meta).length > 0 ? meta : undefined
+      );
+      if (!res || !res.message) {
+        throw new Error('Server did not confirm message delivery.');
       }
 
       // Replace optimistic message with server-confirmed message
@@ -1607,7 +1594,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
         {/* ========================================================================= */}
         {/* RIGHT COLUMN: ADVANCED CHAT STREAM (SNAPCHAT / iMESSAGE GRADIENT CANVAS)   */}
         {/* ========================================================================= */}
-        <div className={`md:col-span-8 flex flex-col bg-slate-950/95 relative overflow-hidden ${(!activeConversationId && !resolvingPropertyId && !activeDetail) ? 'hidden md:flex' : 'flex'}`}>
+        <div className={`md:col-span-8 flex flex-col bg-slate-950/95 relative overflow-hidden ${(!activeConversationId && !resolvingPropertyId && !activeDetail && !activeThreadError) ? 'hidden md:flex' : 'flex'}`}>
           {(!activeDetail && resolvingPropertyId) ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
               <div className="w-10 h-10 border-3 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
@@ -1615,6 +1602,37 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 <h4 className="font-bold text-base text-white">Connecting with Verified Agent...</h4>
                 <p className="text-xs text-slate-400">Loading conversation and accommodation inquiry thread</p>
               </div>
+            </div>
+          ) : activeThreadError ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
+              <div className="w-14 h-14 bg-slate-900 text-slate-400 rounded-3xl flex items-center justify-center shadow-inner border border-slate-800">
+                <MessageSquare className="w-7 h-7" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-black text-base text-white">Unable to load this conversation right now</h3>
+                <p className="text-xs text-slate-400 max-w-sm">
+                  {activeThreadErrorMessage || "We couldn't load this conversation right now. Please check your connection and try again."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const failedTarget = failedPropertyTargetRef.current;
+                  if (failedTarget) {
+                    openPropertyConversation(failedTarget.propertyId, failedTarget.studentId, failedTarget.propertyData);
+                  } else if (activeConversationId) {
+                    selectAndLoadConversation(activeConversationId, true);
+                    loadConversations(activeConversationId);
+                  } else if (initialPropertyId) {
+                    openPropertyConversation(initialPropertyId, undefined, initialProperty || undefined);
+                  } else {
+                    loadConversations();
+                  }
+                }}
+                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer transition-colors"
+              >
+                Retry
+              </button>
             </div>
           ) : (!activeConversationId && !activeDetail) ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
@@ -1635,25 +1653,6 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   Start New Hostel Inquiry
                 </button>
               )}
-            </div>
-          ) : activeThreadError ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
-              <div className="w-14 h-14 bg-slate-900 text-slate-400 rounded-3xl flex items-center justify-center shadow-inner border border-slate-800">
-                <MessageSquare className="w-7 h-7" />
-              </div>
-              <div className="space-y-1">
-                <h3 className="font-black text-base text-white">Unable to load this conversation right now</h3>
-                <p className="text-xs text-slate-400 max-w-sm">
-                  We couldn't load this conversation right now. Please check your connection and try again.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => activeConversationId && selectAndLoadConversation(activeConversationId, true)}
-                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer transition-colors"
-              >
-                Retry
-              </button>
             </div>
           ) : (!activeDetail || messagesLoading) ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">

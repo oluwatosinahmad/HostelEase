@@ -3237,37 +3237,15 @@ export const api = {
 
   // In-App Messaging API (Single Central Source of Truth: Backend Database)
   messages: {
-    async startConversation(propertyId: string, initialMessage?: string, studentId?: string, extraPropertyData?: any): Promise<{ conversationId: string; conversation: ConversationItem }> {
+    async startConversation(propertyId: string, initialMessage?: string, studentId?: string, _extraPropertyData?: any): Promise<{ conversationId: string; conversation: ConversationItem }> {
       const cleanPropId = propertyId ? propertyId.trim() : '';
-      let foundProp: any = (extraPropertyData && (extraPropertyData.id === cleanPropId || (extraPropertyData as any).slug === cleanPropId)) ? extraPropertyData : undefined;
-      if (!foundProp) {
-        foundProp = DEFAULT_PROPERTIES.find(p => p.id === cleanPropId || (p as any).slug === cleanPropId);
-      }
-      if (!foundProp && cleanPropId) {
-        try {
-          const res = await api.properties.getById(cleanPropId);
-          if (res?.property) {
-            foundProp = res.property;
-          }
-        } catch {}
-      }
-
       const payload: any = {
         propertyId: cleanPropId,
         initialMessage,
         studentId
       };
-      if (foundProp) {
-        payload.propertyTitle = foundProp.title;
-        payload.propertyAddress = foundProp.address;
-        payload.propertyCoverImage = foundProp.coverImage;
-        payload.areaName = foundProp.area?.name || (foundProp as any).areaName;
-        payload.providerId = (foundProp as any).providerId || (foundProp.provider as any)?.id;
-        payload.providerName = foundProp.provider?.name;
-        payload.providerEmail = (foundProp as any).providerEmail || (foundProp.provider as any)?.email;
-      }
 
-      const res = await fetch(`${API_BASE}/messages/conversations`, {
+      const res = await fetchUserDirectoryApi('/messages/conversations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
         body: JSON.stringify(payload)
@@ -3276,40 +3254,46 @@ export const api = {
         let errText = 'Failed to start conversation';
         try {
           const errData = await res.json();
-          if (errData.error) errText = errData.error;
+          if (errData.message || errData.error) errText = errData.message || errData.error;
         } catch {}
-        throw new Error(errText);
+        const err: any = new Error(errText);
+        err.status = res.status;
+        throw err;
       }
       return await res.json();
     },
 
     async getConversations(): Promise<{ conversations: ConversationItem[] }> {
-      const res = await fetch(`${API_BASE}/messages/conversations`, {
+      const res = await fetchUserDirectoryApi('/messages/conversations', {
         headers: { ...getAuthHeader() }
       });
       if (!res.ok) {
         let errText = 'Failed to fetch conversations';
         try {
           const errData = await res.json();
-          if (errData.error) errText = errData.error;
+          if (errData.message || errData.error) errText = errData.message || errData.error;
         } catch {}
-        throw new Error(errText);
+        const err: any = new Error(errText);
+        err.status = res.status;
+        throw err;
       }
       const data = await res.json();
       return { conversations: Array.isArray(data.conversations) ? data.conversations : [] };
     },
 
     async getConversation(id: string): Promise<ConversationDetail> {
-      const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(id)}`, {
+      const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(id)}`, {
         headers: { ...getAuthHeader() }
       });
       if (!res.ok) {
         let errText = 'Failed to retrieve conversation';
         try {
           const errData = await res.json();
-          if (errData.error) errText = errData.error;
+          if (errData.message || errData.error) errText = errData.message || errData.error;
         } catch {}
-        throw new Error(errText);
+        const err: any = new Error(errText);
+        err.status = res.status;
+        throw err;
       }
       const data = await res.json();
       const rawConv = data.conversation || data;
@@ -3321,7 +3305,7 @@ export const api = {
         conversation: {
           id: rawConv.id || id,
           property: {
-            id: rawProp.id || rawConv.propertyId || 'prop-default',
+            id: rawProp.id || rawConv.propertyId || '',
             title: rawProp.title || rawConv.propertyTitle || 'Hostel Accommodation',
             address: rawProp.address || rawConv.propertyAddress || 'LAUTECH Area, Ogbomoso',
             areaName: rawProp.areaName || rawConv.areaName || 'Under G',
@@ -3332,14 +3316,14 @@ export const api = {
             coverImage: rawProp.coverImage || rawConv.propertyCoverImage || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=85'
           },
           student: {
-            id: rawStudent.id || rawConv.studentId || 'student-default',
+            id: rawStudent.id || rawConv.studentId || '',
             name: rawStudent.name || rawConv.studentName || 'Student',
             avatarUrl: rawStudent.avatarUrl || rawConv.studentAvatar || null,
             isOnline: Boolean(rawStudent.isOnline ?? rawConv.studentIsOnline),
             lastSeenAt: rawStudent.lastSeenAt || rawConv.studentLastSeenAt || null
           },
           provider: {
-            id: rawProvider.id || rawConv.providerId || 'provider-default',
+            id: rawProvider.id || rawConv.providerId || '',
             name: rawProvider.name || rawConv.providerName || 'Verified Agent',
             avatarUrl: rawProvider.avatarUrl || rawConv.providerAvatar || rawProp.coverImage || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=85',
             isOnline: Boolean(rawProvider.isOnline ?? rawConv.providerIsOnline),
@@ -3356,7 +3340,7 @@ export const api = {
     },
 
     async sendMessage(conversationId: string, content: string, messageType?: string, metadata?: any): Promise<{ message: MessageItem }> {
-      const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
         body: JSON.stringify({ content, messageType: messageType || 'TEXT', metadata })
@@ -3365,9 +3349,11 @@ export const api = {
         let errText = 'Failed to send message';
         try {
           const errData = await res.json();
-          if (errData.error) errText = errData.error;
+          if (errData.message || errData.error) errText = errData.message || errData.error;
         } catch {}
-        throw new Error(errText);
+        const err: any = new Error(errText);
+        err.status = res.status;
+        throw err;
       }
       const data = await res.json();
       return data;
@@ -3375,7 +3361,7 @@ export const api = {
 
     async setTyping(conversationId: string, isTyping: boolean): Promise<void> {
       try {
-        await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}/typing`, {
+        await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}/typing`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
           body: JSON.stringify({ isTyping })
@@ -3385,7 +3371,7 @@ export const api = {
 
     async getTyping(conversationId: string): Promise<{ typing: boolean; user: { userId: string; userName: string } | null }> {
       try {
-        const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}/typing`, {
+        const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}/typing`, {
           headers: { ...getAuthHeader() }
         });
         if (res.ok) return await res.json();
@@ -3395,7 +3381,7 @@ export const api = {
 
     async markAsRead(conversationId: string): Promise<{ message: string }> {
       try {
-        const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}/read`, {
+        const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}/read`, {
           method: 'PATCH',
           headers: { ...getAuthHeader() }
         });
@@ -3410,7 +3396,7 @@ export const api = {
 
     async markAllAsRead(): Promise<{ success: boolean; unreadCount: number; message: string }> {
       try {
-        const res = await fetch(`${API_BASE}/messages/conversations/read-all`, {
+        const res = await fetchUserDirectoryApi('/messages/conversations/read-all', {
           method: 'POST',
           headers: { ...getAuthHeader() }
         });
@@ -3425,7 +3411,7 @@ export const api = {
 
     async getUnreadCount(): Promise<{ unreadCount: number }> {
       try {
-        const res = await fetch(`${API_BASE}/messages/unread-count`, {
+        const res = await fetchUserDirectoryApi('/messages/unread-count', {
           headers: { ...getAuthHeader() }
         });
         if (res.ok) return await res.json();
@@ -3435,7 +3421,7 @@ export const api = {
 
     async toggleReaction(conversationId: string, messageId: string, emoji: string): Promise<{ success: boolean; reactions: Record<string, string[]> }> {
       try {
-        const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/reactions`, {
+        const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/reactions`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
           body: JSON.stringify({ emoji })
@@ -3451,7 +3437,7 @@ export const api = {
     },
 
     async reportUser(data: { reportedUserId: string; conversationId?: string; reason: string; description: string }): Promise<{ message: string }> {
-      const res = await fetch(`${API_BASE}/messages/report`, {
+      const res = await fetchUserDirectoryApi('/messages/report', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
         body: JSON.stringify(data)
@@ -3460,7 +3446,7 @@ export const api = {
     },
 
     async deleteMessage(conversationId: string, messageId: string): Promise<{ success: boolean; message: string }> {
-      const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`, {
+      const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`, {
         method: 'DELETE',
         headers: { ...getAuthHeader() }
       });
@@ -3468,7 +3454,7 @@ export const api = {
     },
 
     async clearChat(conversationId: string): Promise<{ success: boolean; message: string }> {
-      const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}/messages`, {
         method: 'DELETE',
         headers: { ...getAuthHeader() }
       });
@@ -3476,7 +3462,7 @@ export const api = {
     },
 
     async deleteConversation(conversationId: string): Promise<{ success: boolean; message: string }> {
-      const res = await fetch(`${API_BASE}/messages/conversations/${encodeURIComponent(conversationId)}`, {
+      const res = await fetchUserDirectoryApi(`/messages/conversations/${encodeURIComponent(conversationId)}`, {
         method: 'DELETE',
         headers: { ...getAuthHeader() }
       });
@@ -3488,7 +3474,7 @@ export const api = {
   presence: {
     async heartbeat(): Promise<{ success: boolean; timestamp: string }> {
       try {
-        const res = await fetch(`${API_BASE}/presence/heartbeat`, {
+        const res = await fetchUserDirectoryApi('/presence/heartbeat', {
           method: 'POST',
           headers: { ...getAuthHeader() }
         });
@@ -3499,7 +3485,7 @@ export const api = {
 
     async setOffline(): Promise<{ success: boolean }> {
       try {
-        const res = await fetch(`${API_BASE}/presence/offline`, {
+        const res = await fetchUserDirectoryApi('/presence/offline', {
           method: 'POST',
           headers: { ...getAuthHeader() }
         });

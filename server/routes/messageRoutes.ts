@@ -74,11 +74,11 @@ export function isAuthorizedParticipant(conv: any, reqUser: any): boolean {
   return isStudent || isProvider;
 }
 
-export function findOrResolveConversation(id: string, reqUser: any, bodyPropertyId?: string): any {
-  if (!id && !bodyPropertyId) return null;
+export function findOrResolveConversation(id: string, _reqUser: any, _bodyPropertyId?: string): any {
+  if (!id) return null;
 
-  // 1. Direct match by conversation ID
-  let conv = db.prepare(`
+  // Direct lookup by conversation ID ONLY — never fabricate properties or auto-create conversations during GET/read requests
+  const conv = db.prepare(`
     SELECT c.*, COALESCE(p.title, 'Hostel Accommodation') as property_title,
            COALESCE(p.address, 'LAUTECH Area, Ogbomoso') as property_address,
            COALESCE(p.property_type, 'SELF_CONTAIN') as property_type,
@@ -110,173 +110,7 @@ export function findOrResolveConversation(id: string, reqUser: any, bodyProperty
     WHERE c.id = ?
   `).get(id) as any;
 
-  if (conv) return conv;
-
-  // 2. Derive property ID if id is formatted as conv_${studentId}_${propertyId} or if bodyPropertyId passed, or if id matches property
-  let propId = bodyPropertyId;
-  let explicitStudentId: string | null = null;
-  if (!propId && id && id.startsWith('conv_')) {
-    const prefix = `conv_${reqUser.id}_`;
-    if (id.startsWith(prefix)) {
-      propId = id.substring(prefix.length);
-    } else {
-      const parts = id.split('_');
-      if (parts.length >= 3) {
-        explicitStudentId = parts[1];
-        propId = parts.slice(2).join('_');
-      }
-    }
-  }
-
-  // Also check if id directly matches a property ID or slug
-  if (!propId && id) {
-    const propCheck = db.prepare('SELECT id FROM properties WHERE id = ? OR slug = ?').get(id, id) as any;
-    if (propCheck) {
-      propId = propCheck.id;
-    }
-  }
-
-  if (propId) {
-    const userRole = (reqUser.role || '').toUpperCase();
-    const isProvider = userRole === 'PROVIDER' || userRole === 'LANDLORD' || userRole === 'AGENT';
-
-    if (isProvider) {
-      // For provider: find conversation for this property managed by this provider
-      conv = db.prepare(`
-        SELECT c.*, COALESCE(p.title, 'Hostel Accommodation') as property_title,
-               COALESCE(p.address, 'LAUTECH Area, Ogbomoso') as property_address,
-               COALESCE(p.property_type, 'SELF_CONTAIN') as property_type,
-               COALESCE(p.distance_from_campus_km, 0.5) as distance_from_campus_km,
-               p.provider_id as property_provider_id,
-               pr.rent_amount, pr.total_mandatory_cost,
-               COALESCE(a.name, 'Under G') as area_name,
-               COALESCE(u_s.full_name, 'Student') as student_name,
-               u_s.avatar_url as student_avatar,
-               u_s.email as student_email,
-               u_p.email as provider_email,
-               COALESCE(u_p.full_name, 'Verified Agent') as provider_name,
-               u_p.avatar_url as provider_avatar,
-               COALESCE(
-                 (SELECT url FROM property_media WHERE property_id = p.id AND is_cover = 1 LIMIT 1),
-                 (SELECT url FROM property_media WHERE property_id = p.id ORDER BY display_order ASC LIMIT 1),
-                 (SELECT url FROM property_media WHERE property_id = p.id LIMIT 1)
-               ) as property_cover,
-               up_s.last_seen_at as student_last_seen_at,
-               up_p.last_seen_at as provider_last_seen_at
-        FROM conversations c
-        LEFT JOIN properties p ON c.property_id = p.id
-        LEFT JOIN areas a ON p.area_id = a.id
-        LEFT JOIN prices pr ON pr.property_id = p.id
-        LEFT JOIN users u_s ON c.student_id = u_s.id
-        LEFT JOIN users u_p ON c.provider_id = u_p.id
-        LEFT JOIN user_presence up_s ON up_s.user_id = c.student_id
-        LEFT JOIN user_presence up_p ON up_p.user_id = c.provider_id
-        WHERE (c.property_id = ? OR p.slug = ?)
-          AND (c.provider_id = ? OR p.provider_id = ? OR c.provider_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?)))
-          AND (? IS NULL OR c.student_id = ?)
-        ORDER BY c.last_message_at DESC
-        LIMIT 1
-      `).get(propId, propId, reqUser.id, reqUser.id, reqUser.email || '', explicitStudentId, explicitStudentId) as any;
-    } else {
-      // For student or admin: find conversation for this property where user is the student
-      conv = db.prepare(`
-        SELECT c.*, COALESCE(p.title, 'Hostel Accommodation') as property_title,
-               COALESCE(p.address, 'LAUTECH Area, Ogbomoso') as property_address,
-               COALESCE(p.property_type, 'SELF_CONTAIN') as property_type,
-               COALESCE(p.distance_from_campus_km, 0.5) as distance_from_campus_km,
-               p.provider_id as property_provider_id,
-               pr.rent_amount, pr.total_mandatory_cost,
-               COALESCE(a.name, 'Under G') as area_name,
-               COALESCE(u_s.full_name, 'Student') as student_name,
-               u_s.avatar_url as student_avatar,
-               u_s.email as student_email,
-               u_p.email as provider_email,
-               COALESCE(u_p.full_name, 'Verified Agent') as provider_name,
-               u_p.avatar_url as provider_avatar,
-               COALESCE(
-                 (SELECT url FROM property_media WHERE property_id = p.id AND is_cover = 1 LIMIT 1),
-                 (SELECT url FROM property_media WHERE property_id = p.id ORDER BY display_order ASC LIMIT 1),
-                 (SELECT url FROM property_media WHERE property_id = p.id LIMIT 1)
-               ) as property_cover,
-               up_s.last_seen_at as student_last_seen_at,
-               up_p.last_seen_at as provider_last_seen_at
-        FROM conversations c
-        LEFT JOIN properties p ON c.property_id = p.id
-        LEFT JOIN areas a ON p.area_id = a.id
-        LEFT JOIN prices pr ON pr.property_id = p.id
-        LEFT JOIN users u_s ON c.student_id = u_s.id
-        LEFT JOIN users u_p ON c.provider_id = u_p.id
-        LEFT JOIN user_presence up_s ON up_s.user_id = c.student_id
-        LEFT JOIN user_presence up_p ON up_p.user_id = c.provider_id
-        WHERE (c.property_id = ? OR p.slug = ?)
-          AND (c.student_id = ? OR c.student_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?)))
-        ORDER BY c.last_message_at DESC
-        LIMIT 1
-      `).get(propId, propId, reqUser.id, reqUser.email || '') as any;
-    }
-
-    if (conv) return conv;
-
-    // 3. Auto-create conversation if missing
-    let property = db.prepare('SELECT id, provider_id FROM properties WHERE id = ? OR slug = ?').get(propId, propId) as any;
-    let providerId = property?.provider_id || 'user-provider-1';
-    let studentId = reqUser.id;
-    if (isProvider) {
-      providerId = reqUser.id;
-      studentId = explicitStudentId || 'user-student-1';
-    }
-
-    try {
-      if (!property) {
-        db.prepare(`
-          INSERT OR IGNORE INTO properties (id, title, address, provider_id, rent_amount, property_type, area_id)
-          VALUES (?, 'Hostel Accommodation', 'LAUTECH Area, Ogbomoso', ?, 150000, 'SELF_CONTAIN', 'area-under-g')
-        `).run(propId, providerId);
-      }
-
-      const targetId = (id && id.startsWith('conv_')) ? id : `conv_${studentId}_${propId}`;
-      db.prepare(`
-        INSERT OR IGNORE INTO conversations (id, property_id, student_id, provider_id, last_message_text, last_message_at)
-        VALUES (?, ?, ?, ?, 'Conversation started', datetime('now'))
-      `).run(targetId, propId, studentId, providerId);
-
-      return db.prepare(`
-        SELECT c.*, COALESCE(p.title, 'Hostel Accommodation') as property_title,
-               COALESCE(p.address, 'LAUTECH Area, Ogbomoso') as property_address,
-               COALESCE(p.property_type, 'SELF_CONTAIN') as property_type,
-               COALESCE(p.distance_from_campus_km, 0.5) as distance_from_campus_km,
-               p.provider_id as property_provider_id,
-               pr.rent_amount, pr.total_mandatory_cost,
-               COALESCE(a.name, 'Under G') as area_name,
-               COALESCE(u_s.full_name, 'Student') as student_name,
-               u_s.avatar_url as student_avatar,
-               u_s.email as student_email,
-               u_p.email as provider_email,
-               COALESCE(u_p.full_name, 'Verified Agent') as provider_name,
-               u_p.avatar_url as provider_avatar,
-               COALESCE(
-                 (SELECT url FROM property_media WHERE property_id = p.id AND is_cover = 1 LIMIT 1),
-                 (SELECT url FROM property_media WHERE property_id = p.id ORDER BY display_order ASC LIMIT 1),
-                 (SELECT url FROM property_media WHERE property_id = p.id LIMIT 1)
-               ) as property_cover,
-               up_s.last_seen_at as student_last_seen_at,
-               up_p.last_seen_at as provider_last_seen_at
-        FROM conversations c
-        LEFT JOIN properties p ON c.property_id = p.id
-        LEFT JOIN areas a ON p.area_id = a.id
-        LEFT JOIN prices pr ON pr.property_id = p.id
-        LEFT JOIN users u_s ON c.student_id = u_s.id
-        LEFT JOIN users u_p ON c.provider_id = u_p.id
-        LEFT JOIN user_presence up_s ON up_s.user_id = c.student_id
-        LEFT JOIN user_presence up_p ON up_p.user_id = c.provider_id
-        WHERE c.id = ?
-      `).get(targetId) as any;
-    } catch (createErr) {
-      console.warn('[MESSAGE_ROUTES] Auto-create conversation warning:', createErr);
-    }
-  }
-
-  return null;
+  return conv || null;
 }
 
 // ----------------------------------------------------
@@ -293,8 +127,9 @@ router.post('/conversations', authenticate, (req: AuthenticatedRequest, res: Res
   try {
     updateUserPresence(req.user.id);
 
-    let property = db.prepare(`
+    const property = db.prepare(`
       SELECT p.id, p.title, p.address, p.provider_id,
+             u.email as provider_email,
              COALESCE(u.full_name, 'Verified Agent') as provider_name,
              u.avatar_url as provider_avatar,
              COALESCE(
@@ -309,36 +144,7 @@ router.post('/conversations', authenticate, (req: AuthenticatedRequest, res: Res
       WHERE p.id = ? OR p.slug = ?
     `).get(propertyId, propertyId) as any;
 
-    if (!property && (req.body.propertyTitle || propertyId)) {
-      const bodyTitle = req.body.propertyTitle || 'Hostel Accommodation';
-      const bodyAddress = req.body.propertyAddress || 'LAUTECH Area, Ogbomoso';
-      const bodyCover = req.body.propertyCoverImage || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=85';
-      const bodyProviderId = req.body.providerId || 'user-provider-1';
-      const bodyProviderName = req.body.providerName || 'Verified Agent';
-      const bodyAreaName = req.body.areaName || 'Under G';
-
-      try {
-        db.prepare(`
-          INSERT OR IGNORE INTO properties (id, title, address, provider_id, rent_amount, property_type, area_id)
-          VALUES (?, ?, ?, ?, 150000, 'SELF_CONTAIN', 'area-under-g')
-        `).run(propertyId, bodyTitle, bodyAddress, bodyProviderId);
-
-        property = {
-          id: propertyId,
-          title: bodyTitle,
-          address: bodyAddress,
-          provider_id: bodyProviderId,
-          provider_name: bodyProviderName,
-          provider_avatar: bodyCover,
-          cover_image: bodyCover,
-          area_name: bodyAreaName
-        };
-      } catch (insertErr) {
-        console.warn('[HOSTEL_RESOLUTION] Could not auto-insert property into DB:', insertErr);
-      }
-    }
-
-    if (!property) {
+    if (!property || !property.provider_id) {
       return res.status(404).json({ error: 'Hostel accommodation not found' });
     }
 
@@ -349,66 +155,64 @@ router.post('/conversations', authenticate, (req: AuthenticatedRequest, res: Res
     let providerId = property.provider_id;
 
     if (isProviderUser) {
-      // If provider is opening, require studentId in body or find existing
+      // Strictly verify the authenticated agent owns this property
+      const ownsProperty =
+        property.provider_id === req.user.id ||
+        (property.provider_email &&
+          req.user.email &&
+          property.provider_email.toLowerCase().trim() === req.user.email.toLowerCase().trim());
+      if (!ownsProperty) {
+        return res.status(403).json({
+          error: 'Access denied: You are not the responsible agent for this property'
+        });
+      }
       if (!req.body.studentId) {
         return res.status(400).json({ error: 'studentId is required when provider initiates conversation' });
       }
-      studentId = req.body.studentId;
-      providerId = req.user.id;
+      const studentExists = db.prepare('SELECT id, full_name FROM users WHERE id = ?').get(req.body.studentId) as any;
+      if (!studentExists) {
+        return res.status(404).json({ error: 'Student account not found' });
+      }
+      studentId = studentExists.id;
+      providerId = property.provider_id;
     }
 
     if (studentId === providerId) {
       return res.status(400).json({ error: 'You cannot initiate a conversation with your own hostel listing' });
     }
 
-    // Check if conversation already exists for this student and property (enforce single active thread)
-    let conv = db.prepare(`
-      SELECT * FROM conversations 
-      WHERE property_id = ? AND (student_id = ? OR student_id IN (SELECT id FROM users WHERE LOWER(email) = LOWER(?)))
-      ORDER BY last_message_at DESC
-      LIMIT 1
-    `).get(property.id, studentId, req.user.email || '') as any;
+    // Atomic idempotent find-or-create on (property_id, student_id, provider_id)
+    let conv: any;
+    let createdNew = false;
 
-    if (!conv) {
-      const convId = `conv_${studentId}_${property.id}`;
-      conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId) as any;
+    db.transaction(() => {
+      conv = db.prepare(`
+        SELECT * FROM conversations 
+        WHERE property_id = ? AND student_id = ? AND provider_id = ?
+        ORDER BY last_message_at DESC
+        LIMIT 1
+      `).get(property.id, studentId, providerId) as any;
+
       if (!conv) {
-        db.prepare(`
-          INSERT OR IGNORE INTO conversations (id, property_id, student_id, provider_id, last_message_text, last_message_at)
-          VALUES (?, ?, ?, ?, ?, datetime('now'))
-        `).run(convId, property.id, studentId, providerId, initialMessage || 'No messages yet');
+        const convId = `conv_${studentId}_${property.id}`;
+        conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId) as any;
+        if (!conv) {
+          db.prepare(`
+            INSERT OR IGNORE INTO conversations (id, property_id, student_id, provider_id, last_message_text, last_message_at)
+            VALUES (?, ?, ?, ?, ?, datetime('now'))
+          `).run(convId, property.id, studentId, providerId, initialMessage?.trim() || 'No messages yet');
 
-        conv = db.prepare(`
-          SELECT * FROM conversations 
-          WHERE id = ? OR (property_id = ? AND student_id = ? AND provider_id = ?)
-        `).get(convId, property.id, studentId, providerId);
+          conv = db.prepare(`
+            SELECT * FROM conversations 
+            WHERE id = ? OR (property_id = ? AND student_id = ? AND provider_id = ?)
+            LIMIT 1
+          `).get(convId, property.id, studentId, providerId);
+          createdNew = true;
+        }
       }
+    })();
 
-      // If initial message provided, save it
-      if (initialMessage && typeof initialMessage === 'string' && initialMessage.trim()) {
-        const cleanMsg = initialMessage.trim();
-        const msgId = `msg-${crypto.randomUUID()}`;
-        db.prepare(`
-          INSERT INTO messages (id, conversation_id, sender_id, sender_role, message_type, content, is_read)
-          VALUES (?, ?, ?, ?, 'TEXT', ?, 0)
-        `).run(msgId, conv.id, req.user.id, req.user.role, cleanMsg);
-
-        // Notify recipient (provider if student sent, or student if provider sent)
-        const recipientId = req.user.id === studentId ? providerId : studentId;
-        const senderName = req.user.fullName || (req.user.role === 'STUDENT' ? 'Student' : 'Agent');
-        sendNotification(
-          recipientId,
-          `New Message about ${property.title}`,
-          `${senderName}: "${cleanMsg.substring(0, 60)}${cleanMsg.length > 60 ? '...' : ''}"`,
-          'NEW_MESSAGE',
-          `/messages?conversationId=${conv.id}&propertyId=${property.id}`,
-          conv.id,
-          msgId,
-          req.user.id
-        );
-      }
-    } else if (initialMessage && typeof initialMessage === 'string' && initialMessage.trim()) {
-      // If conversation already existed, persist new message and notify recipient
+    if (initialMessage && typeof initialMessage === 'string' && initialMessage.trim()) {
       const cleanMsg = initialMessage.trim();
       const msgId = `msg-${crypto.randomUUID()}`;
       db.prepare(`
@@ -436,12 +240,14 @@ router.post('/conversations', authenticate, (req: AuthenticatedRequest, res: Res
       );
     }
 
+    const studentRow = db.prepare('SELECT full_name, avatar_url FROM users WHERE id = ?').get(conv.student_id) as any;
     const providerPresence = getUserPresence(providerId);
     const studentPresence = getUserPresence(studentId);
     const coverImage = property.cover_image || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=85';
 
-    return res.json({
+    return res.status(createdNew ? 201 : 200).json({
       conversationId: conv.id,
+      created: createdNew,
       conversation: {
         id: conv.id,
         propertyId: property.id,
@@ -456,7 +262,7 @@ router.post('/conversations', authenticate, (req: AuthenticatedRequest, res: Res
         providerIsOnline: providerPresence.isOnline,
         providerLastSeenAt: providerPresence.lastSeenAt,
         studentId: conv.student_id,
-        studentName: req.user.role === 'STUDENT' ? (req.user.fullName || 'Student') : 'Student',
+        studentName: studentRow?.full_name || 'Student',
         studentIsOnline: studentPresence.isOnline,
         studentLastSeenAt: studentPresence.lastSeenAt,
         lastMessageText: conv.last_message_text || 'No messages yet',
@@ -820,62 +626,9 @@ router.post('/conversations/:id/messages', authenticate, (req: AuthenticatedRequ
 
     const messageId = `msg-${crypto.randomUUID()}`;
     const cleanContent = content.trim();
+    const autoReplyMessage: any = null;
 
-    // Automated Acknowledgement Reply for Students:
-    let autoReplyMessage: any = null;
-    let shouldGenerateAutoReply = false;
-    let autoReplyId = '';
-    const autoReplyContent = `Hi! Thanks for reaching out. Your message has been received. The verified agent has been notified and will respond as soon as possible.`;
-    const autoMeta = {
-      isAutoReply: true,
-      automated: true,
-      senderTag: 'Hostel Ease Automated Assistant'
-    };
-
-    const userRole = (req.user.role || '').toUpperCase();
-    const isStudent = userRole === 'STUDENT';
-
-    if (isStudent && !metadata?.isAutoReply && (messageType || 'TEXT') !== 'AUTOMATED_ACKNOWLEDGEMENT') {
-      try {
-        // 1. Did provider send a manual message in the last 15 minutes?
-        const recentProviderMsg = db.prepare(`
-          SELECT id FROM messages 
-          WHERE conversation_id = ? AND sender_id != ? 
-            AND (metadata_json IS NULL OR metadata_json NOT LIKE '%"automated":true%')
-            AND created_at > datetime('now', '-15 minutes')
-          LIMIT 1
-        `).get(conv.id, req.user.id) as any;
-
-        // 2. Was an automated assistant acknowledgement sent in this conversation within the last 10 minutes?
-        const recentAutoReply = db.prepare(`
-          SELECT id FROM messages 
-          WHERE conversation_id = ? 
-            AND (message_type = 'AUTOMATED_ACKNOWLEDGEMENT' OR metadata_json LIKE '%"isAutoReply":true%')
-            AND created_at > datetime('now', '-10 minutes')
-          LIMIT 1
-        `).get(conv.id) as any;
-
-        if (!recentProviderMsg && !recentAutoReply) {
-          shouldGenerateAutoReply = true;
-          autoReplyId = `msg-auto-${crypto.randomUUID()}`;
-          autoReplyMessage = {
-            id: autoReplyId,
-            conversationId: conv.id,
-            senderId: conv.provider_id,
-            senderRole: 'PROVIDER',
-            messageType: 'AUTOMATED_ACKNOWLEDGEMENT',
-            content: autoReplyContent,
-            metadata: autoMeta,
-            isRead: true, // Marked as read for the active chatting student
-            createdAt: new Date().toISOString()
-          };
-        }
-      } catch (autoErr) {
-        console.warn('Auto-reply check warning:', autoErr);
-      }
-    }
-
-    // Atomic SQLite transaction for instant execution (<15ms)
+    // Atomic SQLite transaction for real participant message persistence (zero fake auto-replies)
     const sendTx = db.transaction(() => {
       db.prepare(`
         INSERT INTO messages (id, conversation_id, sender_id, sender_role, message_type, content, metadata_json, is_read)
@@ -883,37 +636,18 @@ router.post('/conversations/:id/messages', authenticate, (req: AuthenticatedRequ
       `).run(
         messageId,
         conv.id,
-        req.user.id,
-        req.user.role,
+        req.user!.id,
+        req.user!.role,
         messageType || 'TEXT',
         cleanContent,
         metadata ? JSON.stringify(metadata) : null
       );
 
-      if (shouldGenerateAutoReply && autoReplyMessage) {
-        db.prepare(`
-          INSERT INTO messages (id, conversation_id, sender_id, sender_role, message_type, content, metadata_json, is_read, read_at, created_at)
-          VALUES (?, ?, ?, 'PROVIDER', 'AUTOMATED_ACKNOWLEDGEMENT', ?, ?, 1, datetime('now'), datetime('now'))
-        `).run(
-          autoReplyId,
-          conv.id,
-          conv.provider_id,
-          autoReplyContent,
-          JSON.stringify(autoMeta)
-        );
-
-        db.prepare(`
-          UPDATE conversations
-          SET last_message_text = ?, last_message_at = datetime('now'), updated_at = datetime('now')
-          WHERE id = ?
-        `).run(autoReplyContent, conv.id);
-      } else {
-        db.prepare(`
-          UPDATE conversations
-          SET last_message_text = ?, last_message_at = datetime('now'), updated_at = datetime('now')
-          WHERE id = ?
-        `).run(cleanContent, conv.id);
-      }
+      db.prepare(`
+        UPDATE conversations
+        SET last_message_text = ?, last_message_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ?
+      `).run(cleanContent, conv.id);
     });
     sendTx();
 

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { getStore } from '@netlify/blobs';
 import snapshotData from '../../src/data/initialDataSnapshot.json';
+import { handleMessagingRequest, TrustedPropertyInfo } from './messagingHandler';
 
 // Durable Netlify Blobs store name (strong consistency across all global edge regions)
 const BLOBS_STORE_NAME = 'hostelease-user-directory';
@@ -887,7 +888,8 @@ async function authenticateRequest(
 export async function handleUserDirectoryRequest(
   req: Request,
   storeOverride?: BlobStoreAdapter,
-  emailDispatcher: OtpEmailDispatcher = defaultDispatchOtpEmail
+  emailDispatcher: OtpEmailDispatcher = defaultDispatchOtpEmail,
+  propertyResolverOverride?: (propertyId: string) => Promise<TrustedPropertyInfo | null>
 ): Promise<Response> {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -924,6 +926,20 @@ export async function handleUserDirectoryRequest(
     // =========================================================================
     if (pathname === '/api/auth/email-status' && req.method === 'GET') {
       return jsonResponse(getNetlifyEmailConfigStatus(), 200);
+    }
+
+    // =========================================================================
+    // 0B. DURABLE MESSAGING & PRESENCE (/api/messages/* & /api/presence/*)
+    // =========================================================================
+    if (pathname.startsWith('/api/messages') || pathname.startsWith('/api/presence')) {
+      const msgResponse = await handleMessagingRequest(req, pathname, {
+        store,
+        authenticateRequest,
+        loadUsers,
+        jsonResponse,
+        propertyResolverOverride
+      });
+      if (msgResponse) return msgResponse;
     }
 
     // =========================================================================
