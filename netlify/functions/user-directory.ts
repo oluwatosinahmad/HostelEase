@@ -199,27 +199,37 @@ function getNetlifyEmailConfigStatus() {
   const hasResend = !isPlaceholderKey(process.env.RESEND_API_KEY);
   const hasBrevo = !isPlaceholderKey(process.env.BREVO_API_KEY);
   const fromEmail = resolveNetlifyFromEmail();
-  const activeProvider = hasResend ? 'RESEND_API' : hasBrevo ? 'BREVO_API' : 'NONE';
+  const brevoFrom = (process.env.BREVO_FROM_EMAIL || '').trim() || fromEmail;
+  const resendIsSandbox = fromEmail.toLowerCase().includes('onboarding@resend.dev');
+  const activeProvider =
+    hasBrevo && (!hasResend || resendIsSandbox)
+      ? 'BREVO_API'
+      : hasResend
+        ? 'RESEND_API'
+        : hasBrevo
+          ? 'BREVO_API'
+          : 'NONE';
+  const effectiveFrom = activeProvider === 'BREVO_API' ? brevoFrom : fromEmail;
   const notes: string[] = [];
 
   if (activeProvider === 'RESEND_API') {
     notes.push('Resend API is configured on Netlify.');
-    if (fromEmail.toLowerCase().includes('onboarding@resend.dev')) {
+    if (resendIsSandbox) {
       notes.push(
         'Sender is onboarding@resend.dev (Resend test mode only delivers to your Resend account email). Set EMAIL_FROM to a verified domain address to email all users.'
       );
     }
   } else if (activeProvider === 'BREVO_API') {
-    notes.push('Brevo API is configured on Netlify.');
+    notes.push('Brevo transactional email API is active on Netlify for all user inboxes.');
   } else {
-    notes.push('No email provider credentials configured on Netlify (missing RESEND_API_KEY).');
-    notes.push('Add RESEND_API_KEY and EMAIL_FROM under Netlify Site configuration -> Environment variables, then redeploy.');
+    notes.push('No email provider credentials configured on Netlify (missing BREVO_API_KEY or RESEND_API_KEY).');
+    notes.push('Add BREVO_API_KEY + BREVO_FROM_EMAIL (or RESEND_API_KEY + EMAIL_FROM) under Netlify Environment variables, then redeploy.');
   }
 
   return {
     isConfigured: activeProvider !== 'NONE',
     activeProvider,
-    fromEmail,
+    fromEmail: effectiveFrom,
     hasResendApiKey: hasResend,
     hasBrevoApiKey: hasBrevo,
     notes
@@ -250,10 +260,83 @@ async function defaultDispatchOtpEmail(payload: {
     httpStatus: number;
   } | null = null;
 
+  const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+  const hasBrevo = !isPlaceholderKey(brevoKey);
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
-  if (!isPlaceholderKey(resendKey)) {
+  const hasResend = !isPlaceholderKey(resendKey);
+  const resendFrom = resolveNetlifyFromEmail();
+  const resendIsSandbox = resendFrom.toLowerCase().includes('onboarding@resend.dev');
+
+  const attemptBrevo = async () => {
     try {
-      const from = resolveNetlifyFromEmail();
+      const rawFrom =
+        (process.env.BREVO_FROM_EMAIL || '').trim() ||
+        resolveNetlifyFromEmail();
+      const match = rawFrom.match(/^(.*?)<([^>]+)>$/);
+      const senderName = match ? match[1].trim().replace(/^"|"$/g, '') || 'Hostel Ease' : 'Hostel Ease';
+      const senderEmail = match ? match[2].trim() : rawFrom.trim();
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': brevoKey,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          sender: { name: senderName, email: senderEmail },
+          to: [{ email: payload.to, name: payload.fullName || payload.to }],
+          subject: payload.subject,
+          htmlContent: payload.html,
+          textContent: payload.text
+        })
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as any;
+        if (data?.messageId) {
+          console.log(`[EMAIL_DISPATCH] Brevo accepted ${payload.type} (messageId: ${data.messageId})`);
+          return { success: true, provider: 'BREVO_API', messageId: String(data.messageId) };
+        }
+        lastFailure = {
+          success: false,
+          provider: 'BREVO_API',
+          errorCode: 'EMAIL_DELIVERY_FAILED',
+          error: 'Brevo did not return a delivery confirmation ID.',
+          httpStatus: 502
+        };
+      } else {
+        const errTxt = await res.text().catch(() => '');
+        const classified = classifyNetlifyEmailError(errTxt, res.status);
+        console.error(`[EMAIL_DISPATCH_ERROR] Brevo HTTP ${res.status} (${classified.errorCode}): ${errTxt.slice(0, 160)}`);
+        lastFailure = {
+          success: false,
+          provider: 'BREVO_API',
+          errorCode: classified.errorCode,
+          error: classified.userMessage,
+          httpStatus: classified.httpStatus
+        };
+      }
+    } catch (err: any) {
+      const classified = classifyNetlifyEmailError(err?.message || '');
+      console.error('[EMAIL_DISPATCH_ERROR] Brevo network failure:', (err?.message || 'unknown').slice(0, 160));
+      lastFailure = {
+        success: false,
+        provider: 'BREVO_API',
+        errorCode: classified.errorCode,
+        error: classified.userMessage,
+        httpStatus: classified.httpStatus
+      };
+    }
+    return null;
+  };
+
+  // Prefer Brevo FIRST when Resend is still on onboarding@resend.dev sandbox mode
+  if (hasBrevo && resendIsSandbox) {
+    const brevoOk = await attemptBrevo();
+    if (brevoOk) return brevoOk;
+  }
+
+  if (hasResend && !(hasBrevo && resendIsSandbox && lastFailure)) {
+    try {
+      const from = resendFrom;
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
@@ -306,58 +389,9 @@ async function defaultDispatchOtpEmail(payload: {
     }
   }
 
-  const brevoKey = (process.env.BREVO_API_KEY || '').trim();
-  if (!isPlaceholderKey(brevoKey)) {
-    try {
-      const rawFrom =
-        (process.env.BREVO_FROM_EMAIL || '').trim() ||
-        resolveNetlifyFromEmail();
-      const match = rawFrom.match(/^(.*?)<([^>]+)>$/);
-      const senderName = match ? match[1].trim().replace(/^"|"$/g, '') || 'Hostel Ease' : 'Hostel Ease';
-      const senderEmail = match ? match[2].trim() : rawFrom.trim();
-      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
-        method: 'POST',
-        headers: {
-          'api-key': brevoKey,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          sender: { name: senderName, email: senderEmail },
-          to: [{ email: payload.to, name: payload.fullName || payload.to }],
-          subject: payload.subject,
-          htmlContent: payload.html,
-          textContent: payload.text
-        })
-      });
-      if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as any;
-        if (data?.messageId) {
-          console.log(`[EMAIL_DISPATCH] Brevo accepted ${payload.type} (messageId: ${data.messageId})`);
-          return { success: true, provider: 'BREVO_API', messageId: String(data.messageId) };
-        }
-      } else {
-        const errTxt = await res.text().catch(() => '');
-        const classified = classifyNetlifyEmailError(errTxt, res.status);
-        console.error(`[EMAIL_DISPATCH_ERROR] Brevo HTTP ${res.status} (${classified.errorCode}): ${errTxt.slice(0, 160)}`);
-        lastFailure = {
-          success: false,
-          provider: 'BREVO_API',
-          errorCode: classified.errorCode,
-          error: classified.userMessage,
-          httpStatus: classified.httpStatus
-        };
-      }
-    } catch (err: any) {
-      const classified = classifyNetlifyEmailError(err?.message || '');
-      console.error('[EMAIL_DISPATCH_ERROR] Brevo network failure:', (err?.message || 'unknown').slice(0, 160));
-      lastFailure = {
-        success: false,
-        provider: 'BREVO_API',
-        errorCode: classified.errorCode,
-        error: classified.userMessage,
-        httpStatus: classified.httpStatus
-      };
-    }
+  if (hasBrevo && !resendIsSandbox) {
+    const brevoOk = await attemptBrevo();
+    if (brevoOk) return brevoOk;
   }
 
   // NEVER return fake success and NEVER log OTP codes or API secrets

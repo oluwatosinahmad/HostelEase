@@ -135,37 +135,42 @@ class EmailService {
     const isResendSmtp =
       hasSmtp && (process.env.SMTP_HOST?.includes('resend.com') || process.env.SMTP_USER === 'resend');
 
+    const fromEmail = this.resolveFromEmail();
+    const brevoFrom = (process.env.BREVO_FROM_EMAIL || '').trim() || fromEmail;
+    const resendIsSandbox = fromEmail.toLowerCase().includes('onboarding@resend.dev');
+
     let activeProvider: EmailDeliveryConfigStatus['activeProvider'] = 'NONE';
-    if (hasResend) activeProvider = 'RESEND_API';
+    if (hasBrevo && (!hasResend || resendIsSandbox)) activeProvider = 'BREVO_API';
+    else if (hasResend) activeProvider = 'RESEND_API';
     else if (hasBrevo) activeProvider = 'BREVO_API';
     else if (isResendSmtp) activeProvider = 'RESEND_SMTP';
     else if (hasSmtp) activeProvider = 'CUSTOM_SMTP';
 
-    const fromEmail = this.resolveFromEmail();
+    const effectiveFrom = activeProvider === 'BREVO_API' ? brevoFrom : fromEmail;
     const notes: string[] = [];
 
     if (activeProvider === 'RESEND_API') {
       notes.push('Resend API is configured.');
-      if (fromEmail.toLowerCase().includes('onboarding@resend.dev')) {
+      if (resendIsSandbox) {
         notes.push(
           'Sender is currently onboarding@resend.dev (Resend test mode only delivers to your own Resend account email). Set EMAIL_FROM to an address on a verified domain to email all users.'
         );
       }
     } else if (activeProvider === 'BREVO_API') {
-      notes.push('Brevo transactional email API is configured.');
+      notes.push('Brevo transactional email API is active for all user inboxes.');
     } else if (activeProvider === 'RESEND_SMTP') {
       notes.push('Resend SMTP is configured (smtp.resend.com).');
     } else if (activeProvider === 'CUSTOM_SMTP') {
       notes.push(`Custom SMTP is configured (${process.env.SMTP_HOST}).`);
     } else {
-      notes.push('No email provider credentials configured (RESEND_API_KEY is empty).');
-      notes.push('Set RESEND_API_KEY and EMAIL_FROM in .env (and Netlify Environment Variables) to deliver OTP emails.');
+      notes.push('No email provider credentials configured (RESEND_API_KEY / BREVO_API_KEY is empty).');
+      notes.push('Set BREVO_API_KEY + BREVO_FROM_EMAIL (or RESEND_API_KEY + EMAIL_FROM) in .env and Netlify Environment Variables.');
     }
 
     return {
       isConfigured: activeProvider !== 'NONE',
       activeProvider,
-      fromEmail,
+      fromEmail: effectiveFrom,
       hasResendApiKey: hasResend,
       hasBrevoApiKey: hasBrevo,
       hasSmtpHost: hasSmtp,
@@ -285,10 +290,38 @@ class EmailService {
     emailType: string
   ): Promise<SendEmailResult> {
     let lastFailure: SendEmailResult | null = null;
+    const hasBrevo = !isPlaceholderValue(process.env.BREVO_API_KEY);
+    const resendFrom = this.resolveFromEmail();
+    const resendIsSandbox = resendFrom.toLowerCase().includes('onboarding@resend.dev');
 
-    // 1. Official Resend API (Primary)
+    // If Brevo is configured and Resend is still in onboarding@resend.dev sandbox mode,
+    // dispatch via Brevo FIRST so external user inboxes succeed immediately with zero wasted attempt.
+    if (hasBrevo && resendIsSandbox) {
+      try {
+        const brevoRes = await this.sendViaBrevo(toEmail, toName, subject, html, text);
+        if (brevoRes?.success) {
+          console.log(`[EmailService] Brevo accepted ${emailType} (messageId: ${brevoRes.messageId})`);
+          return brevoRes;
+        }
+        if (brevoRes) {
+          lastFailure = brevoRes;
+        }
+      } catch (err: any) {
+        const classified = classifyProviderError(err?.message || '');
+        console.error(`[EmailService] Brevo request failed for ${emailType}:`, (err?.message || 'Unknown error').slice(0, 180));
+        lastFailure = {
+          success: false,
+          provider: 'BREVO_API',
+          errorCode: classified.errorCode,
+          error: classified.userMessage,
+          httpStatus: classified.httpStatus
+        };
+      }
+    }
+
+    // 1. Official Resend API (Primary when custom verified domain is set, or fallback)
     const resend = this.getResendClient();
-    if (resend) {
+    if (resend && !(hasBrevo && resendIsSandbox && lastFailure)) {
       try {
         const from = this.resolveFromEmail();
         const { data, error } = await resend.emails.send({
@@ -340,8 +373,8 @@ class EmailService {
       }
     }
 
-    // 2. Brevo API (Secondary if configured)
-    if (!isPlaceholderValue(process.env.BREVO_API_KEY)) {
+    // 2. Brevo API (Secondary fallback if not already attempted first)
+    if (hasBrevo && !resendIsSandbox) {
       try {
         const brevoRes = await this.sendViaBrevo(toEmail, toName, subject, html, text);
         if (brevoRes?.success) {
