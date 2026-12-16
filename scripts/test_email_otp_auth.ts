@@ -51,10 +51,11 @@ async function run() {
   const initialUsersCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as any).c;
 
   const ts = Date.now();
+  const directStudentEmail = `direct_student_${ts}@lautech.edu.ng`;
   const studentEmail = `otp_student_${ts}@lautech.edu.ng`;
   const agentEmail = `otp_agent_${ts}@hostelease.ng`;
   const expiredEmail = `otp_expired_${ts}@lautech.edu.ng`;
-  const testEmails = [studentEmail, agentEmail, expiredEmail];
+  const testEmails = [directStudentEmail, studentEmail, agentEmail, expiredEmail];
 
   // Spy on emailService to capture generated 6-digit OTPs while testing BOTH failure & delivery paths
   const captured: CapturedEmail[] = [];
@@ -129,8 +130,31 @@ async function run() {
     return { status: res.status, json };
   };
 
+  const prevRequireOtp = process.env.REQUIRE_EMAIL_OTP;
   try {
-    console.log('--- PART A: Real Error Handling When Email Provider Is Missing / Rejects ---');
+    console.log('--- PART 0: Default Direct Email + Password Registration (REQUIRE_EMAIL_OTP=false) ---');
+    process.env.REQUIRE_EMAIL_OTP = 'false';
+    const directReg = await post('/api/auth/register', {
+      email: directStudentEmail,
+      password: 'DirectPassword1!',
+      fullName: 'Direct Signup Student',
+      role: 'STUDENT'
+    });
+    assert(
+      directReg.status === 201 && Boolean(directReg.json.token) && directReg.json.user?.email === directStudentEmail,
+      'Default mode creates account immediately with email + password (HTTP 201, no OTP required)'
+    );
+    const directLogin = await post('/api/auth/login', {
+      email: directStudentEmail,
+      password: 'DirectPassword1!'
+    });
+    assert(
+      directLogin.status === 200 && directLogin.json.user?.email === directStudentEmail,
+      'Direct-registered user logs in immediately with email + password'
+    );
+
+    console.log('\n--- PART A: Real Error Handling When Email OTP Is Enabled (REQUIRE_EMAIL_OTP=true) ---');
+    process.env.REQUIRE_EMAIL_OTP = 'true';
 
     // 0A. Without API credentials configured, backend MUST NOT return fake 200 success
     simulateMode = 'PASS_THROUGH';
@@ -437,6 +461,8 @@ async function run() {
     const fnLoginNew = await callFn('/api/auth/login', { email: fnEmail, password: 'NetlifyNewPass2026!' });
     assert(fnLoginNew.status === 200 && fnLoginNew.json.user?.email === fnEmail, '[Netlify] Login succeeds with new password');
   } finally {
+    if (prevRequireOtp === undefined) delete process.env.REQUIRE_EMAIL_OTP;
+    else process.env.REQUIRE_EMAIL_OTP = prevRequireOtp;
     // Restore original emailService methods
     emailService.sendVerificationOTP = origSendVerify;
     emailService.sendPasswordResetEmail = origSendReset;

@@ -81,10 +81,13 @@ async function run() {
   assert(baseDir.status === 200 && Array.isArray(baseDir.json.users) && baseDir.json.users.length > 0, `Baseline durable directory loads existing production users (${baseDir.json.users?.length})`);
   const baselineCount = baseDir.json.total;
 
-  // 2. Register new Student (2-Step Email OTP Verification)
+  // Ensure default direct email+password registration mode (REQUIRE_EMAIL_OTP=false)
+  process.env.REQUIRE_EMAIL_OTP = 'false';
+
+  // 2. Register new Student (Immediate email + password registration, no OTP required)
   const ts = Date.now();
   const studentEmail = `dir_student_${ts}@lautech.edu.ng`;
-  const studentRegInit = await callFn('/api/auth/register', {
+  const studentReg = await callFn('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -95,22 +98,13 @@ async function run() {
       role: 'STUDENT'
     })
   });
-  assert(studentRegInit.status === 200 && studentRegInit.json.verificationRequired === true, 'New Student registration triggers 6-digit email OTP verification (account not yet active)');
-  const studentOtp = getLatestOtpFor(studentEmail);
-  assert(/^\d{6}$/.test(studentOtp), 'Student receives cryptographically generated 6-digit OTP email');
-
-  const studentReg = await callFn('/api/auth/verify-email', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: studentEmail, code: studentOtp })
-  });
-  assert(studentReg.status === 201 && studentReg.json.user?.role === 'STUDENT', 'New Student verifies OTP and activates account (HTTP 201, role=STUDENT)');
-  assert(!('passwordHash' in (studentReg.json.user || {})), 'Student verify response never exposes passwordHash');
+  assert(studentReg.status === 201 && studentReg.json.user?.role === 'STUDENT' && Boolean(studentReg.json.token), 'New Student registers immediately with email + password (HTTP 201, role=STUDENT)');
+  assert(!('passwordHash' in (studentReg.json.user || {})), 'Student register response never exposes passwordHash');
   assert(store.raw.has(`profile/${studentReg.json.user.id}`), 'Student profile blob created durably');
 
-  // 3. Register new Agent (using AGENT role alias + 2-Step Email OTP)
+  // 3. Register new Agent (using AGENT role alias — immediate registration)
   const agentEmail = `dir_agent_${ts}@hostelease.ng`;
-  const agentRegInit = await callFn('/api/auth/register', {
+  const agentReg = await callFn('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -122,14 +116,7 @@ async function run() {
       providerDetails: { businessName: 'Okafor Premier Lodges' }
     })
   });
-  assert(agentRegInit.status === 200 && agentRegInit.json.verificationRequired === true, 'New Agent registration triggers 6-digit email OTP verification');
-  const agentOtp = getLatestOtpFor(agentEmail);
-  const agentReg = await callFn('/api/auth/verify-email', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: agentEmail, code: agentOtp })
-  });
-  assert(agentReg.status === 201 && agentReg.json.user?.role === 'PROVIDER', 'New Agent verifies OTP and activates account (HTTP 201, canonical role=PROVIDER)');
+  assert(agentReg.status === 201 && agentReg.json.user?.role === 'PROVIDER' && Boolean(agentReg.json.token), 'New Agent registers immediately with email + password (HTTP 201, canonical role=PROVIDER)');
   assert(agentReg.json.user?.businessName === 'Okafor Premier Lodges', 'Agent businessName saved on profile');
   assert(agentReg.json.user?.verificationStatus === 'PENDING', 'New Agent starts with verificationStatus=PENDING');
   assert(store.raw.has(`profile/${agentReg.json.user.id}`), 'Agent profile blob created durably');
@@ -172,9 +159,10 @@ async function run() {
   });
   assert(afterReloginDir.json.users.length === 1, 'Re-login does NOT create duplicate profile record');
 
-  // 6. Partial failure recovery test (profile write fails temporarily during verify -> retry succeeds without duplicate)
+  // 6. Partial failure recovery test (profile write fails temporarily -> retry succeeds without duplicate)
   const partialEmail = `dir_partial_${ts}@lautech.edu.ng`;
-  const partialInit = await callFn('/api/auth/register', {
+  store.setFailProfileWrites(2); // Fails both initial attempt and automatic internal retry
+  const partialReg1 = await callFn('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -183,15 +171,6 @@ async function run() {
       fullName: 'Toluwanimi Ade',
       role: 'STUDENT'
     })
-  });
-  assert(partialInit.status === 200 && partialInit.json.verificationRequired === true, 'Partial recovery test user receives OTP');
-  const partialOtp = getLatestOtpFor(partialEmail);
-
-  store.setFailProfileWrites(2); // Fails both initial attempt and automatic internal retry
-  const partialReg1 = await callFn('/api/auth/verify-email', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: partialEmail, code: partialOtp })
   });
   assert(partialReg1.status === 503 && partialReg1.json.code === 'PROFILE_INITIALIZATION_FAILED', 'Partial profile failure returns HTTP 503 PROFILE_INITIALIZATION_FAILED (does NOT falsely report success)');
 

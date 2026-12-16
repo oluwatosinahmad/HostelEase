@@ -13,6 +13,10 @@ const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 const OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds
 const OTP_MAX_ATTEMPTS = 5;
 
+function isEmailOtpRequired(): boolean {
+  return String(process.env.REQUIRE_EMAIL_OTP || 'false').trim().toLowerCase() === 'true';
+}
+
 const JWT_SECRET =
   process.env.AUTH_JWT_SECRET ||
   process.env.JWT_SECRET ||
@@ -228,6 +232,7 @@ function getNetlifyEmailConfigStatus() {
 
   return {
     isConfigured: activeProvider !== 'NONE',
+    emailOtpRequired: isEmailOtpRequired(),
     activeProvider,
     fromEmail: effectiveFrom,
     hasResendApiKey: hasResend,
@@ -1013,7 +1018,6 @@ export async function handleUserDirectoryRequest(
       }
 
       const nowIso = new Date().toISOString();
-      const otpCode = generateSixDigitOtp();
       const passwordHash = bcrypt.hashSync(password, 10);
 
       const businessName =
@@ -1021,6 +1025,73 @@ export async function handleUserDirectoryRequest(
           ? String(body.providerDetails?.businessName || body.businessName || '').trim() ||
             `${fullName} Accommodations`
           : undefined;
+
+      // Direct email + password registration (default while custom domain is not yet hosted;
+      // set REQUIRE_EMAIL_OTP=true in Netlify once your custom domain is verified in Resend).
+      if (!isEmailOtpRequired()) {
+        const userId = `usr-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+        const newUser: DurableUserRecord = {
+          id: userId,
+          fullName,
+          email,
+          phone,
+          role: normalizedRole,
+          passwordHash,
+          avatarUrl,
+          accountStatus: 'ACTIVE',
+          isActive: true,
+          emailVerified: true,
+          verificationStatus: normalizedRole === 'PROVIDER' ? 'PENDING' : 'VERIFIED',
+          department: body.studentDetails?.department ? String(body.studentDetails.department).trim() : undefined,
+          level: body.studentDetails?.level ? String(body.studentDetails.level).trim() : undefined,
+          matricNo:
+            body.studentDetails?.matricNo || body.studentDetails?.matricNumber
+              ? String(body.studentDetails?.matricNo || body.studentDetails?.matricNumber).trim()
+              : undefined,
+          gender: body.studentDetails?.gender ? String(body.studentDetails.gender).trim() : undefined,
+          businessName,
+          address: body.providerDetails?.address ? String(body.providerDetails.address).trim() : undefined,
+          idType: normalizedRole === 'PROVIDER' ? String(body.providerDetails?.idType || 'NIN') : undefined,
+          profileInitialized: false,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+
+        users.unshift(newUser);
+        await saveUsers(store, users);
+
+        try {
+          await ensureProfileBlob(store, newUser, 1);
+          newUser.profileInitialized = true;
+          newUser.updatedAt = new Date().toISOString();
+          await saveUsers(store, users);
+        } catch (profileErr: any) {
+          console.error('[REGISTER_PROFILE_INIT_ERROR] Auth user created but profile blob failed:', userId, profileErr);
+          return jsonResponse(
+            {
+              error: 'PROFILE_INITIALIZATION_FAILED',
+              code: 'PROFILE_INITIALIZATION_FAILED',
+              recoverable: true,
+              message:
+                'Your account credentials were created, but profile initialization temporarily failed. Please click Sign Up or Log In again to complete setup safely.'
+            },
+            503
+          );
+        }
+
+        const token = signAuthJwt(newUser);
+        return jsonResponse(
+          {
+            success: true,
+            message: 'Account created successfully! Welcome to Hostel Ease.',
+            token,
+            user: sanitizeUserForClient(newUser)
+          },
+          201
+        );
+      }
+
+      const otpCode = generateSixDigitOtp();
 
       const pendingRecord: PendingEmailVerification = {
         id: `ver-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,

@@ -18,6 +18,7 @@ router.get('/email-status', (_req, res: Response) => {
   const status = emailService.getConfigStatus();
   return res.json({
     ...status,
+    emailOtpRequired: isEmailOtpRequired(),
     supabaseAuth: {
       isServerConfigured: isServerSupabaseConfigured()
     }
@@ -40,6 +41,10 @@ function normalizeEmail(email: string): string {
 const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 const OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds
 const OTP_MAX_ATTEMPTS = 5;
+
+function isEmailOtpRequired(): boolean {
+  return String(process.env.REQUIRE_EMAIL_OTP || 'false').trim().toLowerCase() === 'true';
+}
 
 function hashOtp(code: string): string {
   return crypto.createHash('sha256').update(String(code).trim()).digest('hex');
@@ -120,6 +125,87 @@ router.post('/register', async (req, res: Response) => {
 
     const passwordHash = bcrypt.hashSync(password, 10);
     const avatarUrl = req.body.avatarUrl || req.body.avatar_url || null;
+
+    // Direct email + password registration (default while custom domain is not yet hosted;
+    // set REQUIRE_EMAIL_OTP=true once your custom domain is verified in Resend).
+    if (!isEmailOtpRequired()) {
+      const userId = `user-${crypto.randomUUID()}`;
+      let userRecord: any;
+      let createdProfile: any = null;
+
+      db.transaction(() => {
+        db.prepare(`
+          INSERT INTO users (id, email, password_hash, full_name, phone, role, avatar_url, account_status, is_active, email_verified, department, level, matric_no, gender, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, 1, ?, ?, ?, ?, datetime('now'), datetime('now'))
+        `).run(
+          userId,
+          cleanEmail,
+          passwordHash,
+          fullName.trim(),
+          phone?.trim() || null,
+          role,
+          avatarUrl,
+          studentDetails?.department?.trim() || null,
+          studentDetails?.level?.trim() || null,
+          studentDetails?.matricNo?.trim() || studentDetails?.matricNumber?.trim() || null,
+          studentDetails?.gender?.trim() || 'ANY'
+        );
+
+        const profileRes = ensureUserProfile(userId, role, {
+          fullName: fullName.trim(),
+          department: studentDetails?.department,
+          level: studentDetails?.level,
+          matricNo: studentDetails?.matricNo || studentDetails?.matricNumber,
+          gender: studentDetails?.gender,
+          businessName: providerDetails?.businessName,
+          address: providerDetails?.address,
+          idType: providerDetails?.idType
+        });
+        createdProfile = profileRes.profile;
+
+        if (!createdProfile) {
+          throw new Error('Failed to initialize user profile record');
+        }
+
+        userRecord = db.prepare(`
+          SELECT id, email, full_name as fullName, phone, role, avatar_url as avatarUrl,
+                 account_status as accountStatus, is_active as isActive, email_verified as emailVerified,
+                 department, level, matric_no as matricNo, gender, created_at as createdAt
+          FROM users WHERE id = ?
+        `).get(userId) as any;
+
+        if (userRecord) {
+          userRecord.emailVerified = true;
+          userRecord.isActive = Boolean(userRecord.isActive);
+          userRecord.accountStatus = userRecord.accountStatus || 'ACTIVE';
+          userRecord.verificationStatus = role === 'PROVIDER'
+            ? (createdProfile?.verification_status || 'PENDING')
+            : 'VERIFIED';
+          if (role === 'PROVIDER') {
+            userRecord.businessName = createdProfile?.business_name || providerDetails?.businessName?.trim() || `${fullName.trim()} Accommodations`;
+          }
+        }
+      })();
+
+      try {
+        db.prepare('DELETE FROM email_verifications WHERE LOWER(TRIM(email)) = ?').run(cleanEmail);
+      } catch {}
+
+      const token = generateToken(userRecord);
+      syncService.queueRecordPush('users', userRecord).catch(() => {});
+
+      try {
+        notificationService.createWelcomeNotificationOnSignup(userRecord.id, userRecord.role, userRecord.fullName);
+      } catch {}
+
+      return res.status(201).json({
+        success: true,
+        message: 'Account created successfully! Welcome to Hostel Ease.',
+        token,
+        user: userRecord
+      });
+    }
+
     const otpCode = generateSixDigitOtp();
     const otpHash = hashOtp(otpCode);
     const nowIso = new Date().toISOString();

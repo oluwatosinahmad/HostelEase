@@ -489,7 +489,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <RefreshCw className="w-8 h-8 text-emerald-600 dark:text-emerald-400 animate-spin" />
             <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
               {mode === 'login' ? 'Authenticating credentials...' : 
-               mode === 'register' ? 'Sending verification code...' : 
+               mode === 'register' ? 'Creating your account...' : 
                mode === 'verify_email' ? 'Verifying email code...' :
                mode === 'forgot_password' ? 'Sending reset code...' :
                mode === 'verify_reset_otp' ? 'Verifying reset code...' : 'Updating password...'}

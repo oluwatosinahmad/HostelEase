@@ -490,7 +490,7 @@ export const AuthPageView: React.FC<AuthPageViewProps> = ({
             <RefreshCw className="w-8 h-8 text-emerald-600 dark:text-emerald-400 animate-spin" />
             <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
               {mode === 'login' ? 'Authenticating credentials...' : 
-               mode === 'signup' ? 'Sending verification code...' : 
+               mode === 'signup' ? 'Creating your account...' : 
                mode === 'verify-email' ? 'Verifying email code...' :
                mode === 'forgot-password' ? 'Sending reset code...' :
                mode === 'verify-reset-otp' ? 'Verifying reset code...' : 'Updating password...'}
