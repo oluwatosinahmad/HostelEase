@@ -86,21 +86,26 @@ import {
 } from './offlineFallback';
 import { safeStorage } from '../utils/safeStorage';
 
-const isNetlifyEnv = typeof window !== 'undefined' && window.location.hostname.includes('netlify.app');
+const isLocalhostEnv =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1' ||
+    /^192\.168\.|^10\.|^172\.(1[6-9]|2\d|3[01])\./.test(window.location.hostname));
+const isNetlifyEnv = typeof window !== 'undefined' && !isLocalhostEnv;
 const RAW_API_URL = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_URL || '').replace(/\/+$/, '');
 export const DIRECT_CLOUD_API = 'https://hostelease.oluwatosinahmad.workers.dev/api';
 export const API_BASE = RAW_API_URL 
   ? `${RAW_API_URL}/api` 
   : (isNetlifyEnv ? DIRECT_CLOUD_API : '/api');
 
-// Durable Authentication & Admin User Directory API Base:
-// - On Netlify (https://hostele.netlify.app): same-origin '/api' backed by Netlify Functions + durable Netlify Blobs
+// Durable Authentication, Messaging, Presence & Admin User Directory API Base:
+// - On Netlify / production domain: same-origin '/api' backed by Netlify Functions + durable Netlify Blobs
 // - On Localhost: '/api' proxied to local Express server backed by SQLite (data/hostel_ease.db)
-export const USER_API_BASE = isNetlifyEnv ? '/api' : API_BASE;
+export const USER_API_BASE = '/api';
 
 async function fetchUserDirectoryApi(endpointPath: string, options: RequestInit = {}): Promise<Response> {
   const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-  if (isNetlifyEnv) {
+  if (isNetlifyEnv || cleanPath.startsWith('/messages') || cleanPath.startsWith('/presence')) {
     return await fetch(`${USER_API_BASE}${cleanPath}`, options);
   }
   return await fetchWithCloudFailover(cleanPath, options);
@@ -270,16 +275,8 @@ export function createClientAuthToken(u: any): string {
 }
 
 export function getActiveAuthToken(): string | null {
-  let token = activeInMemoryToken || safeStorage.getItem('hostel_ease_token');
-  if (!token) {
-    const user = getCurrentUser();
-    if (user && (user.id || user.email)) {
-      token = createClientAuthToken(user);
-      safeStorage.setItem('hostel_ease_token', token, true);
-      activeInMemoryToken = token;
-    }
-  }
-  return token;
+  const token = activeInMemoryToken || safeStorage.getItem('hostel_ease_token');
+  return token || null;
 }
 
 export const getAuthToken = getActiveAuthToken;
@@ -2238,13 +2235,8 @@ export const api = {
           return handleClientSideFallbackLogin(payload);
         }
 
-        // Real backend error responses (400, 401, 403, 409)
+        // Real backend error responses (400, 401, 403, 409) — never mask 401 with unsigned local tokens
         const errData = await res.json().catch(() => ({}));
-        if (res.status === 401) {
-          try {
-            return handleClientSideFallbackLogin(payload);
-          } catch {}
-        }
         const err: any = new Error(errData.message || errData.error || `Authentication failed (HTTP ${res.status})`);
         err.code = errData.code || errData.error;
         err.status = res.status;
@@ -2327,14 +2319,20 @@ export const api = {
           return json;
         }
 
-        // Only explicitly invalid/revoked tokens (where server confirms account does not exist AND no token fallback)
-        // should purge credentials. On 404, 500, 502, 503, 504, or cold starts, NEVER purge session!
-        if (res.status === 401 || res.status === 403) {
+        // If the backend explicitly rejects the token with HTTP 401 (e.g. legacy unsigned hl_ token,
+        // expired JWT, or invalid signature), clear the stale session so the user is never stranded
+        // in a broken half-authenticated state where chat/profile APIs return 401.
+        if (res.status === 401) {
+          console.warn('[getMe] Server rejected stored session token (HTTP 401). Clearing stale session.');
+          safeStorage.purgeUserSessionData();
+          setActiveAuthToken(null);
+          return { user: null };
+        }
+        if (res.status === 403) {
           const errData = await res.json().catch(() => ({}));
           const errMsg = errData.error || errData.message || '';
           if (errMsg.includes('revoked') || errMsg.includes('disabled')) {
-            safeStorage.removeItem('hostel_ease_token');
-            safeStorage.removeItem('hostel_ease_user');
+            safeStorage.purgeUserSessionData();
             setActiveAuthToken(null);
             return { user: null };
           }

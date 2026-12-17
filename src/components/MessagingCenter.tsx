@@ -102,7 +102,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   onShowToast,
   onViewOnMap
 }) => {
-  const { user, isLoading } = useAuth();
+  const { user, isLoading, logout } = useAuth();
   const isStudent = user?.role === 'STUDENT';
 
   // Conversations and active state
@@ -121,9 +121,14 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeFilterTab, setActiveFilterTab] = useState<'all' | 'unread'>('all');
   const [conversationsError, setConversationsError] = useState<boolean>(false);
+  const [conversationsErrorMessage, setConversationsErrorMessage] = useState<string | null>(null);
+  const [conversationsAuthError, setConversationsAuthError] = useState<boolean>(false);
   const [activeThreadError, setActiveThreadError] = useState<boolean>(false);
   const [activeThreadErrorMessage, setActiveThreadErrorMessage] = useState<string | null>(null);
+  const [activeThreadAuthError, setActiveThreadAuthError] = useState<boolean>(false);
   const failedPropertyTargetRef = useRef<{ propertyId: string; studentId?: string; propertyData?: Property } | null>(null);
+  const openPropertyConvRef = useRef<((propertyId: string, studentId?: string, initialPropData?: Property) => Promise<void>) | null>(null);
+  const loadConvsRef = useRef<((preferredSelectId?: string) => Promise<void>) | null>(null);
 
   // Advanced Snapchat / iMessage Features
   const [isTyping, setIsTyping] = useState<boolean>(false);
@@ -388,9 +393,16 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
           selectAndLoadConversation(convs[0].id, false, convs[0]);
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('[MessagingCenter] Failed to load conversations:', err);
       setConversationsError(true);
+      const isAuthErr = err?.status === 401;
+      setConversationsAuthError(isAuthErr);
+      setConversationsErrorMessage(
+        isAuthErr
+          ? 'Your session has expired. Please log in again to load your messages.'
+          : err?.message || 'Please check your connection and try again.'
+      );
     } finally {
       setLoading(false);
     }
@@ -472,10 +484,14 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     } catch (err: any) {
       console.error('[MessagingCenter] Failed to load conversation messages:', err);
       setActiveThreadError(true);
+      const isAuthErr = err?.status === 401;
+      setActiveThreadAuthError(isAuthErr);
       setActiveThreadErrorMessage(
-        err?.status === 403
-          ? 'You do not have permission to view this conversation.'
-          : err?.message || "We couldn't load this conversation right now. Please check your connection and try again."
+        isAuthErr
+          ? 'Your session has expired. Please log in again to view this conversation.'
+          : err?.status === 403
+            ? 'You do not have permission to view this conversation.'
+            : err?.message || "We couldn't load this conversation right now. Please check your connection and try again."
       );
     } finally {
       setMessagesLoading(false);
@@ -613,8 +629,10 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
       };
       setActiveDetail(null);
       setActiveThreadError(true);
+      const isAuthErr = err?.status === 401;
+      setActiveThreadAuthError(isAuthErr);
       setActiveThreadErrorMessage(
-        err?.status === 401
+        isAuthErr
           ? 'Your session has expired. Please log in again to message this agent.'
           : err?.status === 403
             ? err?.message || 'You are not authorized to open this conversation.'
@@ -625,9 +643,17 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
         if (listRes?.conversations) {
           setConversations(listRes.conversations);
           setConversationsError(false);
+          setConversationsAuthError(false);
+          setConversationsErrorMessage(null);
         }
-      }).catch(() => {
+      }).catch((listErr: any) => {
         setConversationsError(true);
+        setConversationsAuthError(listErr?.status === 401);
+        setConversationsErrorMessage(
+          listErr?.status === 401
+            ? 'Your session has expired. Please log in again to load your messages.'
+            : listErr?.message || 'Please check your connection and try again.'
+        );
       });
     } finally {
       resolvingPropertyRef.current = null;
@@ -667,7 +693,10 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     }
   }, [initialConversationId, initialPropertyId, user?.id, isLoading]);
 
-  // Instant notification navigation listener (even when already on messages screen)
+  openPropertyConvRef.current = openPropertyConversation;
+  loadConvsRef.current = loadConversations;
+
+  // Instant notification navigation listener (always uses fresh handlers, never stale closures)
   useEffect(() => {
     const handleOpenConv = (e: any) => {
       const convId = e.detail?.conversationId;
@@ -676,9 +705,9 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
       const propData = e.detail?.property;
       if (convId) {
         setActiveConversationId(convId);
-        loadConversations(convId);
+        loadConvsRef.current?.(convId);
       } else if (propId) {
-        openPropertyConversation(propId, studentId, propData);
+        openPropertyConvRef.current?.(propId, studentId, propData);
       }
     };
     window.addEventListener('hostel_ease_open_conversation', handleOpenConv);
@@ -1446,17 +1475,32 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 <div className="w-12 h-12 bg-slate-800 text-slate-400 rounded-2xl flex items-center justify-center mx-auto">
                   <MessageSquare className="w-6 h-6" />
                 </div>
-                <h4 className="text-xs font-black text-slate-200">Unable to load your messages right now</h4>
+                <h4 className="text-xs font-black text-slate-200">
+                  {conversationsAuthError ? 'Session expired' : 'Unable to load your messages right now'}
+                </h4>
                 <p className="text-[11px] text-slate-400 max-w-xs mx-auto">
-                  Please check your connection and try again.
+                  {conversationsErrorMessage || 'Please check your connection and try again.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => loadConversations()}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
-                >
-                  Try Again
-                </button>
+                {conversationsAuthError ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      logout();
+                      window.dispatchEvent(new CustomEvent('hostel_ease_open_auth', { detail: { role: isStudent ? 'STUDENT' : 'PROVIDER' } }));
+                    }}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                  >
+                    Log In Again
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => loadConversations()}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                  >
+                    Try Again
+                  </button>
+                )}
               </div>
             ) : filteredConversations.length === 0 ? (
               <div className="py-16 px-4 text-center space-y-3">
@@ -1614,25 +1658,40 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   {activeThreadErrorMessage || "We couldn't load this conversation right now. Please check your connection and try again."}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const failedTarget = failedPropertyTargetRef.current;
-                  if (failedTarget) {
-                    openPropertyConversation(failedTarget.propertyId, failedTarget.studentId, failedTarget.propertyData);
-                  } else if (activeConversationId) {
-                    selectAndLoadConversation(activeConversationId, true);
-                    loadConversations(activeConversationId);
-                  } else if (initialPropertyId) {
-                    openPropertyConversation(initialPropertyId, undefined, initialProperty || undefined);
-                  } else {
-                    loadConversations();
-                  }
-                }}
-                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer transition-colors"
-              >
-                Retry
-              </button>
+              <div className="flex items-center gap-2 justify-center">
+                {activeThreadAuthError ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      logout();
+                      window.dispatchEvent(new CustomEvent('hostel_ease_open_auth', { detail: { role: isStudent ? 'STUDENT' : 'PROVIDER' } }));
+                    }}
+                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer transition-colors"
+                  >
+                    Log In Again
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const failedTarget = failedPropertyTargetRef.current;
+                      if (failedTarget) {
+                        openPropertyConversation(failedTarget.propertyId, failedTarget.studentId, failedTarget.propertyData);
+                      } else if (activeConversationId) {
+                        selectAndLoadConversation(activeConversationId, true);
+                        loadConversations(activeConversationId);
+                      } else if (initialPropertyId) {
+                        openPropertyConversation(initialPropertyId, undefined, initialProperty || undefined);
+                      } else {
+                        loadConversations();
+                      }
+                    }}
+                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer transition-colors"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
             </div>
           ) : (!activeConversationId && !activeDetail) ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">

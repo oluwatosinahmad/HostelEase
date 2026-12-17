@@ -1,4 +1,4 @@
-import { API_BASE } from './api';
+import { API_BASE, USER_API_BASE } from './api';
 import { safeStorage } from '../utils/safeStorage';
 
 export interface RealtimeMessageEvent {
@@ -215,7 +215,7 @@ class RealtimeClient {
         // 1. Fetch unread counts concurrently
         const [notifRes, msgRes] = await Promise.all([
           fetch(`${API_BASE}/notifications/unread-count`, { headers }).then(r => r.ok ? r.json() : null).catch(() => null),
-          fetch(`${API_BASE}/messages/unread-count`, { headers }).then(r => r.ok ? r.json() : null).catch(() => null)
+          fetch(`${USER_API_BASE}/messages/unread-count`, { headers }).then(r => r.ok ? r.json() : null).catch(() => null)
         ]);
 
         if (notifRes && typeof notifRes.unreadCount === 'number') {

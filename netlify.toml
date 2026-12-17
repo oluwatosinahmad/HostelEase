@@ -10,10 +10,22 @@
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
-# Durable Authentication & Admin User Directory (Backed by Netlify Blobs — strong consistency)
+# Durable Authentication, Messaging, Presence & Admin User Directory (Backed by Netlify Blobs — strong consistency)
 [[redirects]]
   from = "/api/auth/*"
   to = "/.netlify/functions/user-directory/api/auth/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/messages/*"
+  to = "/.netlify/functions/user-directory/api/messages/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/presence/*"
+  to = "/.netlify/functions/user-directory/api/presence/:splat"
   status = 200
   force = true
 

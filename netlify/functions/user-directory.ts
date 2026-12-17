@@ -467,7 +467,7 @@ export interface BlobStoreAdapter {
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, x-user-email, x-user-id, x-user-role',
   'Content-Type': 'application/json',
   'Cache-Control': 'no-store, no-cache, must-revalidate'
 };
