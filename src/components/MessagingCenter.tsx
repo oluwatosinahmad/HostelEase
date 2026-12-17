@@ -45,7 +45,23 @@ import {
   Share2,
   Paperclip,
   Trash2,
-  MoreVertical
+  MoreVertical,
+  Video,
+  PhoneCall,
+  PhoneIncoming,
+  PhoneMissed,
+  Sun,
+  Moon,
+  Star,
+  Pin,
+  BellOff,
+  FileText,
+  Navigation,
+  Forward,
+  ChevronDown,
+  Upload,
+  Lock,
+  Bot
 } from 'lucide-react';
 import { ConversationItem, ConversationDetail, MessageItem, Property } from '../types/hostelEase';
 import { api, getMediaUrl } from '../services/api';
@@ -53,8 +69,11 @@ import { DEFAULT_PROPERTIES } from '../services/offlineFallback';
 import { useAuth } from '../context/AuthContext';
 import { formatNaira, formatDistance } from '../utils/formatters';
 import { formatPresence } from '../utils/presence';
+import { safeStorage } from '../utils/safeStorage';
 import { ReportUserModal } from './ReportUserModal';
 import { ChatImageModal } from './ChatImageModal';
+import { ChatCallModal, ActiveCallSession } from './ChatCallModal';
+import { ChatInfoDrawer, ChatWallpaperStyle } from './ChatInfoDrawer';
 import { playMessageNotificationSound } from '../utils/sound';
 
 interface MessagingCenterProps {
@@ -93,6 +112,87 @@ const ROOM_PHOTO_PRESETS = [
 
 const TAPBACK_EMOJIS = ['❤️', '👍', '🔥', '😂', '⚡', '🤝', '📍'];
 
+const WHATSAPP_EMOJI_GROUPS: { label: string; emojis: string[] }[] = [
+  { label: 'Popular', emojis: ['😊', '😂', '❤️', '👍', '🙏', '🔥', '🤝', '😍', '🙌', '💯', '👌', '😅'] },
+  { label: 'Hostel', emojis: ['🏡', '🏢', '🔑', '🛏️', '💧', '⚡', '📍', '🗺️', '📅', '💰', '🛡️', '📸'] },
+  { label: 'Reactions', emojis: ['✅', '🎉', '👏', '🤔', '😮', '😢', '🚀', '⭐', '📞', '🎥', '🧾', '🚶'] }
+];
+
+const CHAT_THEME_KEY = 'hostel_ease_chat_theme';
+const CHAT_WALLPAPER_KEY = 'hostel_ease_chat_wallpaper';
+const PINNED_CONVS_KEY = 'hostel_ease_pinned_conversations';
+const MUTED_CONVS_KEY = 'hostel_ease_muted_conversations';
+const STARRED_MSGS_KEY = 'hostel_ease_starred_messages';
+
+function formatMessageDateDivider(isoDate: string): string {
+  const d = new Date(isoDate);
+  if (isNaN(d.getTime())) return '';
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfMsg = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfMsg) / 86400000);
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays > 1 && diffDays < 7) {
+    return d.toLocaleDateString([], { weekday: 'long' });
+  }
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function getWallpaperStyle(theme: 'dark' | 'light', wallpaper: ChatWallpaperStyle): React.CSSProperties {
+  const isDark = theme === 'dark';
+  const stroke = isDark ? '%23ffffff' : '%23000000';
+  const opacity = isDark ? '0.045' : '0.055';
+  const doodleSvg = `url("data:image/svg+xml,%3Csvg width='120' height='120' viewBox='0 0 120 120' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' stroke='${stroke}' stroke-opacity='${opacity}' stroke-width='1.4'%3E%3Cpath d='M18 32l12-10 12 10v14H18z'/%3E%3Ccircle cx='88' cy='28' r='8'/%3E%3Cpath d='M78 86h20l-4 10H82z'/%3E%3Cpath d='M22 88a10 10 0 0 1 18-4l-4 12-14-4z'/%3E%3Ccircle cx='58' cy='60' r='5'/%3E%3Cpath d='M52 20l6 6 6-6'/%3E%3C/g%3E%3C/svg%3E")`;
+
+  if (wallpaper === 'minimal') {
+    return { backgroundColor: isDark ? '#0b141a' : '#f4f1ea' };
+  }
+  if (wallpaper === 'emerald') {
+    return {
+      backgroundColor: isDark ? '#071a16' : '#e7f5ee',
+      backgroundImage: isDark
+        ? `radial-gradient(circle at 20% 20%, rgba(16,185,129,0.12), transparent 48%), radial-gradient(circle at 80% 80%, rgba(20,184,166,0.10), transparent 52%), ${doodleSvg}`
+        : `radial-gradient(circle at 20% 20%, rgba(16,185,129,0.12), transparent 50%), ${doodleSvg}`
+    };
+  }
+  if (wallpaper === 'midnight') {
+    return {
+      backgroundColor: isDark ? '#0f172a' : '#e8eef7',
+      backgroundImage: isDark
+        ? `linear-gradient(160deg, #0b141a 0%, #111c2d 50%, #0b141a 100%), ${doodleSvg}`
+        : `linear-gradient(160deg, #eef2f9 0%, #e4ebf5 100%)`
+    };
+  }
+  // Classic WhatsApp Doodle
+  return {
+    backgroundColor: isDark ? '#0b141a' : '#efeae2',
+    backgroundImage: doodleSvg
+  };
+}
+
+function loadJsonArray(key: string): string[] {
+  try {
+    const raw = safeStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadStarredMap(): Record<string, string[]> {
+  try {
+    const raw = safeStorage.getItem(STARRED_MSGS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   initialPropertyId,
   initialConversationId,
@@ -119,7 +219,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   const [messagesLoading, setMessagesLoading] = useState<boolean>(false);
   const [sending, setSending] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [activeFilterTab, setActiveFilterTab] = useState<'all' | 'unread'>('all');
+  const [activeFilterTab, setActiveFilterTab] = useState<'all' | 'unread' | 'pinned' | 'starred'>('all');
   const [conversationsError, setConversationsError] = useState<boolean>(false);
   const [conversationsErrorMessage, setConversationsErrorMessage] = useState<string | null>(null);
   const [conversationsAuthError, setConversationsAuthError] = useState<boolean>(false);
@@ -129,6 +229,36 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   const failedPropertyTargetRef = useRef<{ propertyId: string; studentId?: string; propertyData?: Property } | null>(null);
   const openPropertyConvRef = useRef<((propertyId: string, studentId?: string, initialPropData?: Property) => Promise<void>) | null>(null);
   const loadConvsRef = useRef<((preferredSelectId?: string) => Promise<void>) | null>(null);
+
+  // WhatsApp Dedicated Chat Dark / Light Mode & Wallpaper Theme
+  const [chatTheme, setChatTheme] = useState<'dark' | 'light'>(() => {
+    const saved = safeStorage.getItem(CHAT_THEME_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+    if (typeof document !== 'undefined' && !document.documentElement.classList.contains('dark')) {
+      return 'light';
+    }
+    return 'dark';
+  });
+  const [chatWallpaper, setChatWallpaper] = useState<ChatWallpaperStyle>(() => {
+    const saved = safeStorage.getItem(CHAT_WALLPAPER_KEY) as ChatWallpaperStyle | null;
+    return saved && ['doodle', 'emerald', 'minimal', 'midnight'].includes(saved) ? saved : 'doodle';
+  });
+  const isDarkChat = chatTheme === 'dark';
+
+  // WhatsApp Calling, Contact Info Drawer, Attachment Sheet, Pin/Mute/Star/Forward
+  const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [showInfoDrawer, setShowInfoDrawer] = useState<boolean>(false);
+  const [showAttachmentSheet, setShowAttachmentSheet] = useState<boolean>(false);
+  const [pinnedConvIds, setPinnedConvIds] = useState<string[]>(() => loadJsonArray(PINNED_CONVS_KEY));
+  const [mutedConvIds, setMutedConvIds] = useState<string[]>(() => loadJsonArray(MUTED_CONVS_KEY));
+  const [starredByConv, setStarredByConv] = useState<Record<string, string[]>>(() => loadStarredMap());
+  const [forwardingMessage, setForwardingMessage] = useState<MessageItem | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState<boolean>(false);
+  const [activeEmojiGroupIdx, setActiveEmojiGroupIdx] = useState<number>(0);
+  const [newChatSearch, setNewChatSearch] = useState<string>('');
+  const [showMobilePropertyBar, setShowMobilePropertyBar] = useState<boolean>(true);
+  const imageUploadInputRef = useRef<HTMLInputElement>(null);
+  const docUploadInputRef = useRef<HTMLInputElement>(null);
 
   // Advanced Snapchat / iMessage Features
   const [isTyping, setIsTyping] = useState<boolean>(false);
@@ -740,7 +870,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
             // Check for new incoming messages across all conversations to play chime
             res.conversations.forEach(c => {
               const prevC = conversations.find(p => p.id === c.id);
-              if (prevC && (c.unreadCount || 0) > (prevC.unreadCount || 0)) {
+              if (prevC && (c.unreadCount || 0) > (prevC.unreadCount || 0) && !mutedConvIds.includes(c.id)) {
                 playMessageNotificationSound(`conv-notif-${c.id}-${c.lastMessageAt}`, c.studentId === user?.id ? c.providerId : c.studentId, user?.id);
               }
             });
@@ -1325,22 +1455,312 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     }
   };
 
-  // Filtered conversations list
-  const filteredConversations = conversations.filter(c => {
-    const matchesSearch = 
-      (c.propertyTitle && c.propertyTitle.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (c.studentName && c.studentName.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (c.providerName && c.providerName.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (c.areaName && c.areaName.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (c.lastMessageText && c.lastMessageText.toLowerCase().includes(searchQuery.toLowerCase()));
+  // =========================================================================
+  // WHATSAPP-GRADE FEATURES: THEME, CALLING, PIN/MUTE/STAR, MEDIA, LOCATION
+  // =========================================================================
+  const handleToggleChatTheme = () => {
+    const next = chatTheme === 'dark' ? 'light' : 'dark';
+    setChatTheme(next);
+    safeStorage.setItem(CHAT_THEME_KEY, next);
+    window.dispatchEvent(new CustomEvent('hostel_ease_chat_theme_changed', { detail: { theme: next } }));
+    onShowToast(`Chat switched to ${next === 'dark' ? 'Dark Mode' : 'Light Mode'}`, 'info');
+  };
 
-    if (!matchesSearch) return false;
+  const handleChangeWallpaper = (wp: ChatWallpaperStyle) => {
+    setChatWallpaper(wp);
+    safeStorage.setItem(CHAT_WALLPAPER_KEY, wp);
+    onShowToast('Chat wallpaper updated', 'info');
+  };
 
-    if (activeFilterTab === 'unread') {
-      return (c.unreadCount || 0) > 0;
+  const handleTogglePinConversation = (convId: string) => {
+    setPinnedConvIds(prev => {
+      const exists = prev.includes(convId);
+      const next = exists ? prev.filter(id => id !== convId) : [convId, ...prev];
+      safeStorage.setItem(PINNED_CONVS_KEY, JSON.stringify(next));
+      onShowToast(exists ? 'Conversation unpinned' : 'Conversation pinned to top', 'info');
+      return next;
+    });
+  };
+
+  const handleToggleMuteConversation = (convId: string) => {
+    setMutedConvIds(prev => {
+      const exists = prev.includes(convId);
+      const next = exists ? prev.filter(id => id !== convId) : [convId, ...prev];
+      safeStorage.setItem(MUTED_CONVS_KEY, JSON.stringify(next));
+      onShowToast(exists ? 'Notifications unmuted' : 'Chat notifications muted', 'info');
+      return next;
+    });
+  };
+
+  const handleToggleStarMessage = (msgId: string) => {
+    if (!activeConversationId) return;
+    setStarredByConv(prev => {
+      const current = prev[activeConversationId] || [];
+      const exists = current.includes(msgId);
+      const updated = exists ? current.filter(id => id !== msgId) : [...current, msgId];
+      const nextMap = { ...prev, [activeConversationId]: updated };
+      safeStorage.setItem(STARRED_MSGS_KEY, JSON.stringify(nextMap));
+      onShowToast(exists ? 'Removed from Starred Messages' : 'Message starred', 'info');
+      return nextMap;
+    });
+  };
+
+  const handleStartCall = (callType: 'VOICE' | 'VIDEO') => {
+    if (!activeConversationId || !activeDetail) return;
+    const peer = isStudent ? activeDetail.conversation.provider : activeDetail.conversation.student;
+    const peerName = peer?.name || (isStudent ? 'Verified Agent' : 'Student');
+    const rawAvatar = isStudent
+      ? (activeDetail.conversation.provider?.avatarUrl || activeDetail.conversation.property?.coverImage)
+      : activeDetail.conversation.student?.avatarUrl;
+    setActiveCall({
+      conversationId: activeConversationId,
+      peerName,
+      peerAvatar: getMediaUrl(rawAvatar),
+      peerPhone: (peer as any)?.phone || undefined,
+      propertyTitle: activeDetail.conversation.property?.title,
+      callType,
+      isOnline: Boolean(peer?.isOnline)
+    });
+  };
+
+  const handleCallEnded = async (summary: {
+    conversationId: string;
+    callType: 'VOICE' | 'VIDEO';
+    callStatus: 'COMPLETED' | 'MISSED' | 'CANCELLED';
+    durationSeconds: number;
+  }) => {
+    setActiveCall(null);
+    const label = summary.callType === 'VIDEO' ? 'Video call' : 'Voice call';
+    const durMins = Math.floor(summary.durationSeconds / 60);
+    const durRem = summary.durationSeconds % 60;
+    const durFormatted = summary.durationSeconds > 0
+      ? (durMins > 0 ? `${durMins}m ${durRem}s` : `${durRem}s`)
+      : '';
+    const content =
+      summary.callStatus === 'COMPLETED'
+        ? `${summary.callType === 'VIDEO' ? '📹' : '📞'} ${label} • ${durFormatted || 'Connected'}`
+        : `${summary.callType === 'VIDEO' ? '📹' : '📞'} ${label} • ${summary.callStatus === 'MISSED' ? 'No answer' : 'Cancelled'}`;
+
+    try {
+      const res = await api.messages.sendMessage(summary.conversationId, content, 'CALL_EVENT', {
+        callType: summary.callType,
+        callStatus: summary.callStatus,
+        callDurationSeconds: summary.durationSeconds
+      });
+      if (res?.message && summary.conversationId === activeConversationId) {
+        setActiveDetail(prev => (prev ? { ...prev, messages: [...prev.messages, res.message] } : null));
+      }
+      setConversations(prev =>
+        prev.map(c =>
+          c.id === summary.conversationId
+            ? { ...c, lastMessageText: content, lastMessageAt: new Date().toISOString() }
+            : c
+        )
+      );
+    } catch {
+      // Non-fatal if call log couldn't be written
     }
-    return true;
-  });
+  };
+
+  const handleUploadRealImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeConversationId) return;
+    if (!file.type.startsWith('image/')) {
+      onShowToast('Please choose an image file (JPG, PNG, WEBP).', 'error');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 960;
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const scale = Math.min(maxDim / width, maxDim / height);
+            width = Math.round(width * scale);
+            height = Math.round(height * scale);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.78);
+          setShowAttachmentSheet(false);
+          handleSendPhotoSnap(compressedDataUrl, file.name.replace(/\.[^.]+$/, ''));
+        } catch {
+          onShowToast('Could not process selected photo.', 'error');
+        }
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSendLocationPin = async () => {
+    if (!activeConversationId || !activeDetail) return;
+    setShowAttachmentSheet(false);
+    const prop = activeDetail.conversation?.property;
+    const defaultLabel = prop?.title || 'Hostel Location Pin';
+    const defaultAddress = prop?.address || `${prop?.areaName || 'Under G'}, LAUTECH Ogbomoso`;
+
+    const sendPin = async (lat?: number, lng?: number, labelOverride?: string) => {
+      try {
+        const label = labelOverride || defaultLabel;
+        const text = `📍 Location Shared: ${label} (${defaultAddress})`;
+        const res = await api.messages.sendMessage(activeConversationId, text, 'LOCATION', {
+          locationLabel: label,
+          locationAddress: defaultAddress,
+          locationLat: lat,
+          locationLng: lng
+        });
+        setActiveDetail(prev => (prev ? { ...prev, messages: [...prev.messages, res.message] } : null));
+        setConversations(prev =>
+          prev.map(c =>
+            c.id === activeConversationId
+              ? { ...c, lastMessageText: `📍 ${label}`, lastMessageAt: new Date().toISOString() }
+              : c
+          )
+        );
+        onShowToast('Location pin shared in chat!', 'success');
+      } catch (err: any) {
+        onShowToast(err.message || 'Failed to share location pin', 'error');
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => sendPin(pos.coords.latitude, pos.coords.longitude, 'Current Live Location'),
+        () => sendPin(8.1667, 4.2667, defaultLabel),
+        { timeout: 3500 }
+      );
+    } else {
+      await sendPin(8.1667, 4.2667, defaultLabel);
+    }
+  };
+
+  const handleUploadDocument = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeConversationId) return;
+    if (file.size > 1.5 * 1024 * 1024) {
+      onShowToast('Document must be under 1.5 MB for fast chat delivery.', 'error');
+      return;
+    }
+
+    const sizeText = file.size < 1024 * 1024
+      ? `${Math.max(1, Math.round(file.size / 1024))} KB`
+      : `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
+
+    const reader = new FileReader();
+    reader.onloadend = async () => {
+      try {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : undefined;
+        const res = await api.messages.sendMessage(
+          activeConversationId,
+          `📄 Document: ${file.name} (${sizeText})`,
+          'DOCUMENT',
+          {
+            documentName: file.name,
+            documentSize: sizeText,
+            documentMime: file.type || 'application/octet-stream',
+            documentUrl: dataUrl
+          }
+        );
+        setShowAttachmentSheet(false);
+        setActiveDetail(prev => (prev ? { ...prev, messages: [...prev.messages, res.message] } : null));
+        setConversations(prev =>
+          prev.map(c =>
+            c.id === activeConversationId
+              ? { ...c, lastMessageText: `📄 ${file.name}`, lastMessageAt: new Date().toISOString() }
+              : c
+          )
+        );
+        onShowToast('Document shared successfully!', 'success');
+      } catch (err: any) {
+        onShowToast(err.message || 'Failed to send document', 'error');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleCopyMessageText = (text: string) => {
+    try {
+      navigator.clipboard.writeText(text);
+      onShowToast('Message copied to clipboard', 'success');
+    } catch {
+      onShowToast('Unable to copy message', 'error');
+    }
+  };
+
+  const handleForwardMessageToConversation = async (targetConvId: string) => {
+    if (!forwardingMessage) return;
+    try {
+      const fwdMeta: Record<string, any> = {
+        ...(forwardingMessage.metadata || {}),
+        forwarded: true
+      };
+      delete fwdMeta.reactions;
+      delete fwdMeta.replyToMessageId;
+      delete fwdMeta.replyToText;
+      delete fwdMeta.replyToSender;
+
+      await api.messages.sendMessage(
+        targetConvId,
+        forwardingMessage.content,
+        forwardingMessage.messageType || 'TEXT',
+        fwdMeta
+      );
+      setForwardingMessage(null);
+      onShowToast('Message forwarded!', 'success');
+      if (targetConvId === activeConversationId) {
+        selectAndLoadConversation(targetConvId, true);
+      } else {
+        loadConversations(activeConversationId || undefined);
+      }
+    } catch (err: any) {
+      onShowToast(err.message || 'Failed to forward message', 'error');
+    }
+  };
+
+  const handleMessagesScroll = () => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollToBottom(distanceFromBottom > 180);
+  };
+
+  // Filtered & pinned-first sorted conversations list
+  const filteredConversations = conversations
+    .filter(c => {
+      const q = searchQuery.toLowerCase();
+      const matchesSearch =
+        !q ||
+        (c.propertyTitle && c.propertyTitle.toLowerCase().includes(q)) ||
+        (c.studentName && c.studentName.toLowerCase().includes(q)) ||
+        (c.providerName && c.providerName.toLowerCase().includes(q)) ||
+        (c.areaName && c.areaName.toLowerCase().includes(q)) ||
+        (c.lastMessageText && c.lastMessageText.toLowerCase().includes(q));
+
+      if (!matchesSearch) return false;
+      if (activeFilterTab === 'unread') return (c.unreadCount || 0) > 0;
+      if (activeFilterTab === 'pinned') return pinnedConvIds.includes(c.id);
+      if (activeFilterTab === 'starred') return (starredByConv[c.id] || []).length > 0;
+      return true;
+    })
+    .sort((a, b) => {
+      const aPinned = pinnedConvIds.includes(a.id) ? 1 : 0;
+      const bPinned = pinnedConvIds.includes(b.id) ? 1 : 0;
+      if (aPinned !== bPinned) return bPinned - aPinned;
+      return (
+        new Date(b.lastMessageAt || b.createdAt || 0).getTime() -
+        new Date(a.lastMessageAt || a.createdAt || 0).getTime()
+      );
+    });
 
   if (isLoading && !user) {
     return (
@@ -1374,46 +1794,112 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     );
   }
 
+  const isMobileThreadActive = Boolean(activeConversationId || resolvingPropertyId || activeDetail || activeThreadError);
+  const unreadTotalCount = conversations.reduce((acc, c) => acc + ((c.unreadCount || 0) > 0 ? 1 : 0), 0);
+  const activeStarredIds = activeConversationId ? (starredByConv[activeConversationId] || []) : [];
+
   return (
-    <div data-testid="messaging-center-container" className="max-w-7xl mx-auto px-2 sm:px-4 lg:px-6 pt-2 sm:pt-4 pb-20 md:pb-4">
-      {/* High-End Docked Messenger Container (Fixed Height Viewport - Zero Page Jumps!) */}
-      <div className="bg-slate-900/95 backdrop-blur-xl border border-slate-800 rounded-3xl shadow-2xl overflow-hidden grid grid-cols-1 md:grid-cols-12 h-[calc(100dvh-9.5rem)] sm:h-[calc(100vh-6rem)] max-h-[860px]">
-        
+    <div
+      data-testid="messaging-center-container"
+      data-chat-theme={chatTheme}
+      className={`${
+        isMobileThreadActive
+          ? 'fixed inset-0 z-40 md:static md:inset-auto md:z-auto md:max-w-7xl md:mx-auto md:px-4 lg:px-6 md:pt-4 md:pb-4'
+          : 'max-w-7xl mx-auto px-0 sm:px-4 lg:px-6 pt-0 sm:pt-4 pb-16 md:pb-4'
+      }`}
+    >
+      {/* Hidden Real File Upload Inputs (Device Photos & Documents) */}
+      <input
+        ref={imageUploadInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleUploadRealImage}
+        className="hidden"
+      />
+      <input
+        ref={docUploadInputRef}
+        type="file"
+        accept=".pdf,.doc,.docx,.txt,.png,.jpg,.jpeg"
+        onChange={handleUploadDocument}
+        className="hidden"
+      />
+
+      {/* WhatsApp-Grade Docked Messenger Shell (Native Fullscreen on Phones, Crisp Split-Pane on Desktop) */}
+      <div
+        className={`overflow-hidden grid grid-cols-1 md:grid-cols-12 transition-colors duration-200 ${
+          isMobileThreadActive
+            ? 'h-[100dvh] md:h-[calc(100vh-5.5rem)] md:max-h-[880px] rounded-none md:rounded-3xl border-0 md:border shadow-none md:shadow-2xl'
+            : 'h-[calc(100dvh-7.5rem)] sm:h-[calc(100vh-5.5rem)] md:max-h-[880px] rounded-none sm:rounded-3xl border-y sm:border shadow-none sm:shadow-2xl'
+        } ${
+          isDarkChat
+            ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+            : 'bg-white border-slate-200 text-[#111b21]'
+        }`}
+      >
         {/* ========================================================================= */}
-        {/* LEFT COLUMN: CONVERSATION HUB (SLACK / SNAPCHAT STYLE CHAT LIST)           */}
+        {/* LEFT COLUMN: WHATSAPP CONVERSATION LIST (LIGHT & DARK MODE)               */}
         {/* ========================================================================= */}
-        <div className={`md:col-span-4 border-r border-slate-800 flex flex-col bg-slate-950/90 ${(activeConversationId || resolvingPropertyId) ? 'hidden md:flex' : 'flex'}`}>
-          
-          {/* Header */}
-          <div className="p-4 border-b border-slate-800/80 bg-slate-900/60 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-black">
-                  <MessageCircle className="w-4 h-4" />
+        <div
+          className={`md:col-span-4 border-r flex flex-col relative min-h-0 ${
+            isDarkChat ? 'bg-[#111b21] border-[#2a3942]' : 'bg-white border-slate-200'
+          } ${isMobileThreadActive ? 'hidden md:flex' : 'flex'}`}
+        >
+          {/* WhatsApp Top Header */}
+          <div
+            className={`px-3.5 py-3 border-b space-y-2.5 shrink-0 ${
+              isDarkChat ? 'bg-[#202c33] border-[#2a3942]' : 'bg-[#f0f2f5] border-slate-200/90'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#00a884] to-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
+                  <MessageCircle className="w-5 h-5" />
                 </div>
-                <div>
-                  <h2 className="font-black text-sm text-white tracking-tight">Direct Messages</h2>
-                  <p className="text-[10px] text-emerald-400 font-bold">Verified & Escrow Protected</p>
+                <div className="min-w-0">
+                  <h2 className={`font-black text-sm tracking-tight truncate ${isDarkChat ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                    Direct Messages
+                  </h2>
+                  <p className="text-[10px] text-[#00a884] font-bold flex items-center gap-1 truncate">
+                    <Lock className="w-2.5 h-2.5 shrink-0" />
+                    <span>Verified & Escrow Protected</span>
+                  </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 shrink-0">
+                {/* Chat Dark / Light Mode Toggle */}
+                <button
+                  type="button"
+                  onClick={handleToggleChatTheme}
+                  className={`p-2 rounded-full transition-colors cursor-pointer ${
+                    isDarkChat
+                      ? 'bg-[#2a3942] text-amber-300 hover:bg-[#374650]'
+                      : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-200'
+                  }`}
+                  title={isDarkChat ? 'Switch Chat to Light Mode' : 'Switch Chat to Dark Mode'}
+                  aria-label="Toggle chat dark or light mode"
+                >
+                  {isDarkChat ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                </button>
+
+                {/* Hostel Ease AI Bot Launcher */}
                 <button
                   type="button"
                   onClick={() => window.dispatchEvent(new CustomEvent('hostel_ease_open_ai'))}
-                  className="px-2.5 py-1.5 bg-gradient-to-r from-emerald-600 via-teal-700 to-teal-800 hover:from-emerald-500 hover:to-teal-600 text-white rounded-xl text-xs font-black shadow-md transition-all flex items-center gap-1.5 cursor-pointer border border-emerald-500/30 group"
-                  title={isStudent ? "Open Student AI Assistant Bot" : "Open Agent AI Assistant Bot"}
+                  className="px-2.5 py-1.5 bg-gradient-to-r from-[#00a884] to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white rounded-full text-[11px] font-black shadow-sm transition-all flex items-center gap-1 cursor-pointer"
+                  title={isStudent ? 'Open Student AI Assistant Bot' : 'Open Agent AI Assistant Bot'}
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-amber-300 animate-spin-slow group-hover:rotate-12 transition-transform" />
-                  <span className="hidden sm:inline">{isStudent ? 'AI Bot' : 'Agent Bot'}</span>
-                  <span className="sm:hidden">Bot</span>
+                  <Sparkles className="w-3.5 h-3.5 text-amber-200" />
+                  <span>{isStudent ? 'AI Bot' : 'Agent Bot'}</span>
                 </button>
 
                 {isStudent && (
                   <button
+                    type="button"
                     onClick={() => setShowNewChatSelector(true)}
-                    className="p-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl shadow-lg transition-all cursor-pointer"
-                    title="Inquire about any hostel"
+                    className="hidden md:flex p-2 bg-[#00a884] hover:bg-emerald-500 text-white rounded-full shadow-sm transition-all cursor-pointer"
+                    title="Start new hostel chat"
+                    aria-label="Start new hostel chat"
                   >
                     <PlusCircle className="w-4 h-4" />
                   </button>
@@ -1421,64 +1907,119 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
               </div>
             </div>
 
-            {/* Search Input */}
-            <div className="relative flex items-center bg-slate-800/90 border border-slate-700/80 rounded-2xl px-3 py-2 text-xs text-white focus-within:border-emerald-500 transition-colors shadow-inner">
-              <Search className="w-4 h-4 text-slate-400 mr-2 shrink-0" />
+            {/* WhatsApp Pill Search Input */}
+            <div
+              className={`relative flex items-center rounded-full px-3.5 py-2 text-xs transition-colors ${
+                isDarkChat
+                  ? 'bg-[#111b21] border border-[#2a3942] text-[#e9edef] focus-within:border-[#00a884]'
+                  : 'bg-white border border-slate-200/90 text-[#111b21] focus-within:border-[#00a884] shadow-2xs'
+              }`}
+            >
+              <Search className={`w-4 h-4 mr-2 shrink-0 ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-400'}`} />
               <input
                 type="text"
                 placeholder="Search agent, student, or hostel..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-transparent outline-none text-white placeholder:text-slate-500 text-xs font-medium"
+                className={`w-full bg-transparent outline-none text-xs font-medium ${
+                  isDarkChat ? 'text-[#e9edef] placeholder:text-[#8696a0]' : 'text-[#111b21] placeholder:text-slate-400'
+                }`}
               />
               {searchQuery && (
-                <button onClick={() => setSearchQuery('')} className="text-slate-400 hover:text-white">
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className={isDarkChat ? 'text-[#8696a0] hover:text-white' : 'text-slate-400 hover:text-slate-700'}
+                >
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
-            {/* Filter Tabs */}
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => setActiveFilterTab('all')}
-                className={`flex-1 py-1.5 text-[11px] font-black rounded-xl transition-all cursor-pointer text-center ${
-                  activeFilterTab === 'all'
-                    ? 'bg-emerald-600 text-white shadow-md'
-                    : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                All ({conversations.length})
-              </button>
-              <button
-                onClick={() => setActiveFilterTab('unread')}
-                className={`flex-1 py-1.5 text-[11px] font-black rounded-xl transition-all cursor-pointer text-center ${
-                  activeFilterTab === 'unread'
-                    ? 'bg-emerald-600 text-white shadow-md'
-                    : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Unread
-              </button>
+            {/* WhatsApp Filter Chips (All / Unread / Pinned / Starred) */}
+            <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5">
+              {(
+                [
+                  { id: 'all', label: `All (${conversations.length})` },
+                  { id: 'unread', label: unreadTotalCount > 0 ? `Unread (${unreadTotalCount})` : 'Unread' },
+                  { id: 'pinned', label: 'Pinned' },
+                  { id: 'starred', label: 'Starred' }
+                ] as const
+              ).map((tab) => {
+                const active = activeFilterTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveFilterTab(tab.id)}
+                    className={`px-3 py-1 text-[11px] font-bold rounded-full transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#00a884] text-white shadow-xs'
+                        : isDarkChat
+                          ? 'bg-[#2a3942] text-[#8696a0] hover:text-[#e9edef]'
+                          : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           {/* Conversations Scrollable List */}
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60 p-1.5 space-y-1">
+          <div
+            className={`flex-1 overflow-y-auto divide-y ${
+              isDarkChat ? 'divide-[#222e35]' : 'divide-slate-100'
+            }`}
+          >
+            {/* Pinned AI Assistant Bot Banner Entry (Like Meta AI in WhatsApp!) */}
+            {!searchQuery && activeFilterTab === 'all' && (
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent('hostel_ease_open_ai'))}
+                className={`w-full px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                  isDarkChat ? 'hover:bg-[#202c33]' : 'hover:bg-[#f5f6f6]'
+                }`}
+              >
+                <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#00a884] via-teal-500 to-cyan-400 p-[2px] shrink-0 shadow-sm">
+                  <div className={`w-full h-full rounded-full flex items-center justify-center ${isDarkChat ? 'bg-[#111b21]' : 'bg-white'}`}>
+                    <Bot className="w-5 h-5 text-[#00a884]" />
+                  </div>
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-xs font-black truncate flex items-center gap-1 ${isDarkChat ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                      Hostel Ease AI Assistant
+                      <Sparkles className="w-3 h-3 text-amber-400 shrink-0" />
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-full bg-[#00a884]/15 text-[#00a884] text-[9px] font-black uppercase">
+                      24/7 AI
+                    </span>
+                  </div>
+                  <p className={`text-[11px] truncate ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                    Ask about hostels, Pidgin mode, escrow safety, or compare lodges
+                  </p>
+                </div>
+              </button>
+            )}
+
             {loading ? (
               <div className="py-20 text-center space-y-2">
-                <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
-                <p className="text-xs text-slate-400 font-bold">Loading conversations...</p>
+                <div className="w-6 h-6 border-2 border-[#00a884] border-t-transparent rounded-full animate-spin mx-auto" />
+                <p className={`text-xs font-bold ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                  Loading conversations...
+                </p>
               </div>
             ) : conversationsError && conversations.length === 0 ? (
               <div className="py-16 px-4 text-center space-y-3">
-                <div className="w-12 h-12 bg-slate-800 text-slate-400 rounded-2xl flex items-center justify-center mx-auto">
+                <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mx-auto ${isDarkChat ? 'bg-[#202c33] text-[#8696a0]' : 'bg-slate-100 text-slate-500'}`}>
                   <MessageSquare className="w-6 h-6" />
                 </div>
-                <h4 className="text-xs font-black text-slate-200">
+                <h4 className={`text-xs font-black ${isDarkChat ? 'text-[#e9edef]' : 'text-slate-800'}`}>
                   {conversationsAuthError ? 'Session expired' : 'Unable to load your messages right now'}
                 </h4>
-                <p className="text-[11px] text-slate-400 max-w-xs mx-auto">
+                <p className={`text-[11px] max-w-xs mx-auto ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
                   {conversationsErrorMessage || 'Please check your connection and try again.'}
                 </p>
                 {conversationsAuthError ? (
@@ -1488,7 +2029,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                       logout();
                       window.dispatchEvent(new CustomEvent('hostel_ease_open_auth', { detail: { role: isStudent ? 'STUDENT' : 'PROVIDER' } }));
                     }}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                    className="px-4 py-2 bg-[#00a884] hover:bg-emerald-500 text-white text-xs font-bold rounded-full transition-colors cursor-pointer"
                   >
                     Log In Again
                   </button>
@@ -1496,7 +2037,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   <button
                     type="button"
                     onClick={() => loadConversations()}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                    className="px-4 py-2 bg-[#00a884] hover:bg-emerald-500 text-white text-xs font-bold rounded-full transition-colors cursor-pointer"
                   >
                     Try Again
                   </button>
@@ -1504,14 +2045,18 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
               </div>
             ) : filteredConversations.length === 0 ? (
               <div className="py-16 px-4 text-center space-y-3">
-                <div className="w-12 h-12 bg-slate-800 text-slate-500 rounded-2xl flex items-center justify-center mx-auto">
+                <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mx-auto ${isDarkChat ? 'bg-[#202c33] text-[#8696a0]' : 'bg-slate-100 text-slate-400'}`}>
                   <MessageSquare className="w-6 h-6" />
                 </div>
-                <h4 className="text-xs font-black text-slate-300">No Conversations Found</h4>
-                <p className="text-[11px] text-slate-500 max-w-xs mx-auto">
-                  {isStudent
-                    ? 'Tap the + button to select any verified hostel and message the agent directly.'
-                    : 'Incoming messages from interested students will appear here.'}
+                <h4 className={`text-xs font-black ${isDarkChat ? 'text-[#e9edef]' : 'text-slate-700'}`}>
+                  No Conversations Found
+                </h4>
+                <p className={`text-[11px] max-w-xs mx-auto ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                  {activeFilterTab !== 'all'
+                    ? `No ${activeFilterTab} conversations yet. Switch back to All to see your chats.`
+                    : isStudent
+                      ? 'Tap the + button to select any verified hostel and message the agent directly.'
+                      : 'Incoming messages from interested students will appear here.'}
                 </p>
               </div>
             ) : (
@@ -1520,6 +2065,8 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 const otherPartyName = isStudent ? conv.providerName : conv.studentName;
                 const hasUnread = (conv.unreadCount || 0) > 0;
                 const isOnline = !!conv.isOnline;
+                const isPinned = pinnedConvIds.includes(conv.id);
+                const isMuted = mutedConvIds.includes(conv.id);
                 const convPresenceText = formatPresence(conv.isOnline, conv.lastSeenAt);
                 const rawAvatar = conv.avatarUrl || conv.propertyCoverImage || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=85';
                 const convAvatar = getMediaUrl(rawAvatar);
@@ -1528,30 +2075,32 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   <div
                     key={conv.id}
                     onClick={() => handleSelectConversation(conv.id)}
-                    className={`p-3 rounded-2xl cursor-pointer transition-all flex items-start gap-3 border ${
-                      isSelected 
-                        ? 'bg-emerald-950/80 border-emerald-500/80 shadow-lg' 
-                        : hasUnread 
-                        ? 'bg-amber-950/30 hover:bg-amber-950/50 border-amber-500/40' 
-                        : 'hover:bg-slate-850 bg-slate-900/40 border-transparent'
-                    } group/conv`}
+                    className={`px-3.5 py-3 cursor-pointer transition-colors flex items-center gap-3 group/conv ${
+                      isSelected
+                        ? isDarkChat
+                          ? 'bg-[#2a3942]'
+                          : 'bg-[#f0f2f5]'
+                        : isDarkChat
+                          ? 'hover:bg-[#202c33]'
+                          : 'hover:bg-[#f5f6f6]'
+                    }`}
                   >
-                    {/* Avatar with Real Photo & Online Dot & Click to View */}
-                    <div 
+                    {/* WhatsApp Circular Avatar + Online Dot */}
+                    <div
                       onClick={(e) => {
                         e.stopPropagation();
                         setFullScreenImage({
                           imageUrl: convAvatar,
                           title: otherPartyName,
                           subtitle: conv.propertyTitle,
-                          isOnline: isOnline,
+                          isOnline,
                           presenceText: convPresenceText
                         });
                       }}
                       className="relative shrink-0 cursor-pointer group/itemavatar"
-                      title="Click to view full photo"
+                      title="View full photo"
                     >
-                      <div className="w-11 h-11 rounded-2xl overflow-hidden bg-slate-800 border border-slate-700/80 shadow-md flex items-center justify-center transition-transform group-hover/itemavatar:scale-105">
+                      <div className={`w-12 h-12 rounded-full overflow-hidden shadow-xs flex items-center justify-center transition-transform group-hover/itemavatar:scale-105 ${isDarkChat ? 'bg-[#202c33]' : 'bg-slate-200'}`}>
                         {convAvatar ? (
                           <img
                             src={convAvatar}
@@ -1562,29 +2111,40 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                             }}
                           />
                         ) : null}
-                        <div className={`absolute inset-0 flex items-center justify-center font-black text-xs text-white -z-10 ${
-                          isStudent ? 'bg-gradient-to-br from-emerald-500 to-teal-700' : 'bg-gradient-to-br from-indigo-500 to-purple-700'
+                        <div className={`absolute inset-0 flex items-center justify-center font-black text-sm text-white -z-10 ${
+                          isStudent ? 'bg-gradient-to-br from-[#00a884] to-teal-700' : 'bg-gradient-to-br from-indigo-500 to-purple-700'
                         }`}>
                           {otherPartyName ? otherPartyName.charAt(0).toUpperCase() : 'H'}
                         </div>
                       </div>
-                      <span className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 border-2 border-slate-900 rounded-full shadow-sm ${
-                        isOnline ? 'bg-emerald-400' : 'bg-slate-500'
-                      }`} />
+                      {isOnline && (
+                        <span className={`absolute bottom-0 right-0 w-3.5 h-3.5 bg-[#00a884] border-2 rounded-full ${isDarkChat ? 'border-[#111b21]' : 'border-white'}`} />
+                      )}
                     </div>
 
                     <div className="flex-1 min-w-0 space-y-0.5">
-                      {/* Name & Timestamp & Delete */}
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-xs font-black text-white truncate flex items-center gap-1">
-                          <span>{otherPartyName}</span>
-                          {isStudent && <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 inline" />}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={`text-[13px] font-bold truncate flex items-center gap-1 ${isDarkChat ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                          <span className="truncate">{otherPartyName}</span>
+                          {isStudent && <ShieldCheck className="w-3.5 h-3.5 text-[#00a884] shrink-0" />}
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
-                          <span className="text-[10px] text-slate-400 font-bold">
+                          <span className={`text-[10px] font-semibold ${hasUnread ? 'text-[#00a884]' : isDarkChat ? 'text-[#8696a0]' : 'text-slate-400'}`}>
                             {conv.lastMessageAt ? new Date(conv.lastMessageAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
                           </span>
-                          {/* WhatsApp Style Delete Conversation Button on hover */}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleTogglePinConversation(conv.id);
+                            }}
+                            className={`p-1 rounded-full transition-all opacity-0 group-hover/conv:opacity-100 cursor-pointer ${
+                              isPinned ? 'opacity-100 text-[#00a884]' : isDarkChat ? 'text-[#8696a0] hover:text-white' : 'text-slate-400 hover:text-slate-700'
+                            }`}
+                            title={isPinned ? 'Unpin chat' : 'Pin chat'}
+                          >
+                            <Pin className="w-3 h-3" />
+                          </button>
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1595,37 +2155,30 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                                 targetName: otherPartyName
                               });
                             }}
-                            className="p-1 text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 rounded-lg transition-all opacity-0 group-hover/conv:opacity-100 cursor-pointer"
+                            className="p-1 text-slate-400 hover:text-rose-500 rounded-full transition-all opacity-0 group-hover/conv:opacity-100 cursor-pointer"
                             title="Delete Conversation"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3 h-3" />
                           </button>
                         </div>
                       </div>
 
-                      {/* Property Title & Presence status */}
-                      <div className="flex items-center justify-between gap-1">
-                        <p className="text-[11px] font-bold text-emerald-400 truncate">
-                          🏢 {conv.propertyTitle} <span className="text-slate-500 font-normal">({conv.areaName})</span>
-                        </p>
-                        {isOnline && (
-                          <span className="text-[9px] font-bold text-emerald-400 shrink-0 flex items-center gap-1">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                            Online
-                          </span>
-                        )}
-                      </div>
+                      <p className="text-[11px] font-semibold text-[#00a884] truncate">
+                        🏢 {conv.propertyTitle} <span className={`font-normal ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>• {conv.areaName}</span>
+                      </p>
 
-                      {/* Last Message Snippet */}
-                      <div className="flex items-center justify-between gap-2 pt-0.5">
-                        <p className={`text-[11px] truncate ${hasUnread ? 'font-black text-white' : 'text-slate-400 font-medium'}`}>
-                          {conv.lastMessageText || 'Tap to chat'}
+                      <div className="flex items-center justify-between gap-2">
+                        <p className={`text-[11px] truncate ${hasUnread ? (isDarkChat ? 'font-bold text-white' : 'font-bold text-[#111b21]') : (isDarkChat ? 'text-[#8696a0]' : 'text-slate-500')}`}>
+                          {conv.lastMessageText || 'Tap to start chatting'}
                         </p>
-                        {hasUnread && (
-                          <span className="px-1.5 py-0.5 bg-emerald-500 text-slate-950 text-[9px] font-black rounded-full shrink-0">
-                            {conv.unreadCount} new
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isMuted && <BellOff className={`w-3 h-3 ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-400'}`} />}
+                          {hasUnread && (
+                            <span className="min-w-[20px] h-5 px-1.5 bg-[#00a884] text-white text-[10px] font-black rounded-full flex items-center justify-center">
+                              {conv.unreadCount}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1633,28 +2186,57 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
               })
             )}
           </div>
+
+          {/* Mobile Phone Floating WhatsApp New Chat Button (FAB) */}
+          {isStudent && !isMobileThreadActive && (
+            <button
+              type="button"
+              onClick={() => setShowNewChatSelector(true)}
+              className="md:hidden absolute bottom-4 right-4 z-20 w-14 h-14 rounded-2xl bg-[#00a884] hover:bg-emerald-500 active:scale-95 text-white shadow-xl shadow-emerald-900/40 flex items-center justify-center transition-all cursor-pointer"
+              title="New Hostel Chat"
+              aria-label="Start new hostel chat"
+            >
+              <MessageSquare className="w-6 h-6" />
+            </button>
+          )}
         </div>
 
         {/* ========================================================================= */}
-        {/* RIGHT COLUMN: ADVANCED CHAT STREAM (SNAPCHAT / iMESSAGE GRADIENT CANVAS)   */}
+        {/* RIGHT COLUMN: WHATSAPP CHAT STREAM (LIGHT & DARK MODE + VOICE/VIDEO CALL) */}
         {/* ========================================================================= */}
-        <div className={`md:col-span-8 flex flex-col bg-slate-950/95 relative overflow-hidden ${(!activeConversationId && !resolvingPropertyId && !activeDetail && !activeThreadError) ? 'hidden md:flex' : 'flex'}`}>
+        <div
+          className={`md:col-span-8 flex flex-col relative overflow-hidden min-h-0 ${
+            isDarkChat ? 'bg-[#0b141a]' : 'bg-[#efeae2]'
+          } ${!isMobileThreadActive ? 'hidden md:flex' : 'flex'}`}
+        >
           {(!activeDetail && resolvingPropertyId) ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
-              <div className="w-10 h-10 border-3 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
+              <div className="w-10 h-10 border-3 border-[#00a884] border-t-transparent rounded-full animate-spin mx-auto" />
               <div className="space-y-1">
-                <h4 className="font-bold text-base text-white">Connecting with Verified Agent...</h4>
-                <p className="text-xs text-slate-400">Loading conversation and accommodation inquiry thread</p>
+                <h4 className={`font-bold text-base ${isDarkChat ? 'text-white' : 'text-slate-900'}`}>
+                  Connecting with Verified Agent...
+                </h4>
+                <p className={`text-xs ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                  Loading conversation and accommodation inquiry thread
+                </p>
               </div>
             </div>
           ) : activeThreadError ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
-              <div className="w-14 h-14 bg-slate-900 text-slate-400 rounded-3xl flex items-center justify-center shadow-inner border border-slate-800">
+              <div
+                className={`w-14 h-14 rounded-3xl flex items-center justify-center shadow-inner border ${
+                  isDarkChat
+                    ? 'bg-[#202c33] text-[#8696a0] border-[#2a3942]'
+                    : 'bg-white text-slate-500 border-slate-200'
+                }`}
+              >
                 <MessageSquare className="w-7 h-7" />
               </div>
               <div className="space-y-1">
-                <h3 className="font-black text-base text-white">Unable to load this conversation right now</h3>
-                <p className="text-xs text-slate-400 max-w-sm">
+                <h3 className={`font-black text-base ${isDarkChat ? 'text-white' : 'text-slate-900'}`}>
+                  Unable to load this conversation right now
+                </h3>
+                <p className={`text-xs max-w-sm ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
                   {activeThreadErrorMessage || "We couldn't load this conversation right now. Please check your connection and try again."}
                 </p>
               </div>
@@ -1666,7 +2248,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                       logout();
                       window.dispatchEvent(new CustomEvent('hostel_ease_open_auth', { detail: { role: isStudent ? 'STUDENT' : 'PROVIDER' } }));
                     }}
-                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer transition-colors"
+                    className="px-5 py-2.5 bg-[#00a884] hover:bg-emerald-500 text-white font-bold text-xs rounded-full shadow-md cursor-pointer transition-colors"
                   >
                     Log In Again
                   </button>
@@ -1686,7 +2268,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                         loadConversations();
                       }
                     }}
-                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer transition-colors"
+                    className="px-5 py-2.5 bg-[#00a884] hover:bg-emerald-500 text-white font-bold text-xs rounded-full shadow-md cursor-pointer transition-colors"
                   >
                     Retry
                   </button>
@@ -1694,55 +2276,94 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
               </div>
             </div>
           ) : (!activeConversationId && !activeDetail) ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
-              <div className="w-16 h-16 bg-slate-900 text-emerald-400 rounded-3xl flex items-center justify-center shadow-inner border border-slate-800">
-                <MessageSquare className="w-8 h-8" />
+            <div
+              style={getWallpaperStyle(chatTheme, chatWallpaper)}
+              className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-5"
+            >
+              <div
+                className={`w-20 h-20 rounded-full flex items-center justify-center shadow-lg border ${
+                  isDarkChat
+                    ? 'bg-[#202c33] text-[#00a884] border-[#2a3942]'
+                    : 'bg-white text-[#00a884] border-slate-200'
+                }`}
+              >
+                <MessageCircle className="w-10 h-10" />
               </div>
-              <div className="space-y-1">
-                <h3 className="font-black text-base text-white">Select an Accommodation Thread</h3>
-                <p className="text-xs text-slate-400 max-w-sm">
-                  Chat directly with verified agents to ask about water, electricity, caution fees, and send room photo snaps.
+              <div className="space-y-1.5 max-w-sm">
+                <h3 className={`font-black text-lg ${isDarkChat ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                  Hostel Ease Messenger
+                </h3>
+                <p className={`text-xs leading-relaxed ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-600'}`}>
+                  Message verified agents directly, start voice or HD video calls, share room photos, location pins, and book safe escrow-backed tours.
                 </p>
               </div>
-              {isStudent && (
+              <div className="flex items-center gap-2 flex-wrap justify-center">
+                {isStudent && (
+                  <button
+                    type="button"
+                    onClick={() => setShowNewChatSelector(true)}
+                    className="px-5 py-2.5 bg-[#00a884] hover:bg-emerald-500 text-white font-black text-xs rounded-full shadow-lg cursor-pointer transition-all"
+                  >
+                    Start New Hostel Chat
+                  </button>
+                )}
                 <button
-                  onClick={() => setShowNewChatSelector(true)}
-                  className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs rounded-2xl shadow-lg cursor-pointer transition-all"
+                  type="button"
+                  onClick={handleToggleChatTheme}
+                  className={`px-4 py-2.5 rounded-full text-xs font-bold border flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    isDarkChat
+                      ? 'bg-[#202c33] border-[#2a3942] text-amber-300 hover:bg-[#2a3942]'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
                 >
-                  Start New Hostel Inquiry
+                  {isDarkChat ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                  <span>{isDarkChat ? 'Try Light Mode' : 'Try Dark Mode'}</span>
                 </button>
-              )}
+              </div>
+              <p className={`text-[10px] font-semibold flex items-center gap-1 pt-2 ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                <Lock className="w-3 h-3 text-[#00a884]" />
+                Private participant-verified chat • Escrow Protected
+              </p>
             </div>
           ) : (!activeDetail || messagesLoading) ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
-              <div className="w-8 h-8 border-3 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
+              <div className="w-8 h-8 border-3 border-[#00a884] border-t-transparent rounded-full animate-spin mx-auto" />
               <div className="space-y-1">
-                <h4 className="font-bold text-sm text-white">Loading messages...</h4>
-                <p className="text-xs text-slate-400">Loading verified inquiry history and messages</p>
+                <h4 className={`font-bold text-sm ${isDarkChat ? 'text-white' : 'text-slate-900'}`}>
+                  Loading messages...
+                </h4>
+                <p className={`text-xs ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                  Loading verified inquiry history and messages
+                </p>
               </div>
             </div>
           ) : (
             <>
-              {/* TOP STICKY CHAT HEADER: Profile, Status & Property Anchor */}
-              <div className="p-3 sm:p-4 bg-slate-900/90 backdrop-blur-md border-b border-slate-800/80 shadow-md space-y-2 shrink-0">
-                <div className="flex items-center justify-between gap-3">
+              {/* TOP STICKY WHATSAPP HEADER: Back, Contact Profile, Voice/Video Call, Menu */}
+              <div
+                className={`px-2.5 sm:px-4 py-2.5 border-b shadow-xs space-y-2 shrink-0 z-20 ${
+                  isDarkChat
+                    ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                    : 'bg-[#f0f2f5] border-slate-200/90 text-[#111b21]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
                   {(() => {
                     const otherUser = isStudent ? activeDetail.conversation.provider : activeDetail.conversation.student;
-                    const otherName = isStudent 
-                      ? (activeDetail.conversation.provider?.name || 'Verified Agent') 
+                    const otherName = isStudent
+                      ? (activeDetail.conversation.provider?.name || 'Verified Agent')
                       : (activeDetail.conversation.student?.name || 'Student');
-                    const rawAvatar = isStudent 
+                    const rawAvatar = isStudent
                       ? (activeDetail.conversation.provider?.avatarUrl || activeDetail.conversation.property?.coverImage)
                       : (activeDetail.conversation.student?.avatarUrl);
                     const otherAvatar = getMediaUrl(rawAvatar);
                     const isOnline = otherUser?.isOnline ?? false;
                     const lastSeenAt = otherUser?.lastSeenAt ?? null;
                     const presenceText = formatPresence(isOnline, lastSeenAt);
-                    const badgeTitle = isStudent ? 'Verified Landlord / Agent' : 'Verified Student';
                     const isPeerTyping = !!activeDetail.typingUser;
 
                     return (
-                      <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
                         {/* Mobile Back Button */}
                         <button
                           type="button"
@@ -1750,41 +2371,33 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                             setActiveConversationId(null);
                             setActiveDetail(null);
                             setResolvingPropertyId(null);
+                            setShowInfoDrawer(false);
+                            setShowAttachmentSheet(false);
                             resolvingPropertyRef.current = null;
                             try {
                               window.history.replaceState({ view: 'messages' }, '', '#messages');
                             } catch {}
                           }}
-                          className="md:hidden p-2.5 min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-300 hover:text-white bg-slate-800 active:bg-slate-700 rounded-xl cursor-pointer shrink-0"
+                          className={`md:hidden p-2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-full cursor-pointer shrink-0 transition-colors ${
+                            isDarkChat ? 'text-[#aebac1] hover:bg-[#2a3942]' : 'text-slate-700 hover:bg-slate-200'
+                          }`}
                           aria-label="Back to conversations"
                         >
-                          <ChevronLeft className="w-5 h-5" />
+                          <ChevronLeft className="w-6 h-6" />
                         </button>
 
-                        {/* Clickable Profile / Hostel Image */}
+                        {/* Clickable Avatar (Opens Contact Info Drawer) */}
                         <button
                           type="button"
-                          onClick={() => {
-                            if (otherAvatar) {
-                              setFullScreenImage({
-                                imageUrl: otherAvatar,
-                                title: otherName,
-                                subtitle: isStudent ? (activeDetail.conversation.property?.title || 'Hostel Accommodation') : 'Student Inquiry Profile',
-                                isOnline,
-                                presenceText
-                              });
-                            }
-                          }}
-                          className={`relative shrink-0 rounded-2xl group focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
-                            otherAvatar ? 'cursor-pointer hover:scale-105 active:scale-95 transition-transform' : 'cursor-default'
-                          }`}
-                          title={otherAvatar ? `Click to view ${otherName}'s full-size photo` : otherName}
+                          onClick={() => setShowInfoDrawer(true)}
+                          className="relative shrink-0 rounded-full group cursor-pointer focus:outline-none"
+                          title={`View ${otherName}'s contact & hostel info`}
                         >
                           {otherAvatar ? (
                             <img
                               src={otherAvatar}
                               alt={otherName}
-                              className="w-10 h-10 rounded-2xl object-cover shadow-md border border-slate-700/80 group-hover:border-emerald-500 transition-colors"
+                              className="w-10 h-10 rounded-full object-cover shadow-xs border border-[#00a884]/30"
                               onError={(e) => {
                                 (e.currentTarget as HTMLElement).style.display = 'none';
                                 (e.currentTarget.parentElement?.querySelector('.fallback-initial') as HTMLElement)?.style.setProperty('display', 'flex');
@@ -1792,113 +2405,254 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                             />
                           ) : null}
                           <div
-                            className={`fallback-initial w-10 h-10 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-700 text-white items-center justify-center font-black text-sm shadow-md ${
+                            className={`fallback-initial w-10 h-10 rounded-full bg-gradient-to-br from-[#00a884] to-teal-700 text-white items-center justify-center font-black text-sm shadow-xs ${
                               otherAvatar ? 'hidden' : 'flex'
                             }`}
                           >
                             {otherName.charAt(0).toUpperCase()}
                           </div>
                           <span
-                            className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-slate-900 ${
-                              isPeerTyping || isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-500'
-                            }`}
-                            title={isPeerTyping ? 'typing...' : (isOnline ? 'Online now' : presenceText)}
+                            className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 ${
+                              isDarkChat ? 'border-[#202c33]' : 'border-[#f0f2f5]'
+                            } ${isPeerTyping || isOnline ? 'bg-[#00a884]' : 'bg-slate-400'}`}
                           />
                         </button>
 
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs sm:text-sm font-black text-white truncate">
+                        {/* Clickable Name & Live Status */}
+                        <button
+                          type="button"
+                          onClick={() => setShowInfoDrawer(true)}
+                          className="min-w-0 text-left flex-1 cursor-pointer group"
+                          title="Tap for Contact & Hostel Info"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className={`text-[13px] sm:text-sm font-black truncate group-hover:underline ${isDarkChat ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
                               {otherName}
                             </span>
-                            <span className="px-2 py-0.5 rounded-full text-[9px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 uppercase flex items-center gap-0.5">
-                              <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                              {badgeTitle}
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
+                            <span className="hidden lg:inline-flex px-2 py-0.5 rounded-full text-[9px] font-black bg-[#00a884]/15 text-[#00a884] uppercase">
+                              {isStudent ? 'Verified Agent' : 'Verified Student'}
                             </span>
                           </div>
-                          <p className="text-[10px] text-slate-300 font-medium truncate flex items-center gap-1.5 mt-0.5">
+                          <p className="text-[11px] font-medium truncate flex items-center gap-1">
                             {isPeerTyping ? (
-                              <>
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                                <span className="text-emerald-400 font-bold animate-pulse">
-                                  typing...
-                                </span>
-                              </>
+                              <span className="text-[#00a884] font-bold animate-pulse">typing...</span>
                             ) : (
-                              <>
-                                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
-                                <span className={isOnline ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>
-                                  {presenceText}
-                                </span>
-                              </>
+                              <span className={isOnline ? 'text-[#00a884] font-semibold' : isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}>
+                                {presenceText}
+                              </span>
                             )}
-                            {(activeDetail.conversation.provider as any)?.phone && isStudent && (
-                              <span className="text-slate-400 font-normal">• 📞 {(activeDetail.conversation.provider as any).phone}</span>
-                            )}
+                            <span className={`hidden sm:inline ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-400'}`}>
+                              • Tap for info
+                            </span>
                           </p>
-                        </div>
+                        </button>
                       </div>
                     );
                   })()}
 
-                  {/* Actions Right */}
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  {/* WhatsApp Right Action Controls: Video Call, Voice Call, Theme, Search, 3-Dots */}
+                  <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                    {/* HD Video Call Button */}
                     <button
+                      type="button"
+                      onClick={() => handleStartCall('VIDEO')}
+                      className={`p-2 sm:p-2.5 rounded-full transition-colors cursor-pointer ${
+                        isDarkChat
+                          ? 'text-[#aebac1] hover:text-[#00a884] hover:bg-[#2a3942]'
+                          : 'text-slate-700 hover:text-[#00a884] hover:bg-slate-200/80'
+                      }`}
+                      title="Start HD Video Call"
+                      aria-label="Start Video Call"
+                    >
+                      <Video className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+                    </button>
+
+                    {/* Voice Call Button */}
+                    <button
+                      type="button"
+                      onClick={() => handleStartCall('VOICE')}
+                      className={`p-2 sm:p-2.5 rounded-full transition-colors cursor-pointer ${
+                        isDarkChat
+                          ? 'text-[#aebac1] hover:text-[#00a884] hover:bg-[#2a3942]'
+                          : 'text-slate-700 hover:text-[#00a884] hover:bg-slate-200/80'
+                      }`}
+                      title="Start Voice Call"
+                      aria-label="Start Voice Call"
+                    >
+                      <Phone className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+                    </button>
+
+                    {/* Desktop Quick Book Tour Button */}
+                    <button
+                      type="button"
                       onClick={() => setShowBookTourModal(true)}
-                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs rounded-xl shadow-lg flex items-center gap-1.5 transition-all cursor-pointer"
+                      className="hidden lg:flex px-3 py-1.5 ml-1 bg-[#00a884] hover:bg-emerald-500 text-white font-black text-[11px] rounded-full shadow-sm items-center gap-1.5 transition-all cursor-pointer"
                       title="Book Hostel Inspection Tour"
                     >
                       <Calendar className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Book Tour</span>
+                      <span>Book Tour</span>
                     </button>
 
+                    {/* Desktop Quick Theme Toggle */}
                     <button
-                      onClick={handleSendGatePasscode}
-                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold text-xs rounded-xl border border-slate-700 flex items-center gap-1 transition-all cursor-pointer"
-                      title="Send Secure Gate Entry Passcode"
+                      type="button"
+                      onClick={handleToggleChatTheme}
+                      className={`hidden sm:flex p-2 rounded-full transition-colors cursor-pointer ${
+                        isDarkChat
+                          ? 'text-amber-300 hover:bg-[#2a3942]'
+                          : 'text-slate-600 hover:bg-slate-200/80'
+                      }`}
+                      title={isDarkChat ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+                      aria-label="Toggle chat theme"
                     >
-                      <Key className="w-3.5 h-3.5 text-amber-400" />
-                      <span className="hidden sm:inline">Passcode</span>
+                      {isDarkChat ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
                     </button>
 
-                    {/* In-Chat Search Button */}
+                    {/* In-Chat Search */}
                     <button
                       type="button"
                       onClick={() => setShowInChatSearch(!showInChatSearch)}
-                      className={`p-2 rounded-xl transition-colors cursor-pointer ${
-                        showInChatSearch ? 'text-emerald-400 bg-emerald-950/60' : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                      className={`hidden sm:flex p-2 rounded-full transition-colors cursor-pointer ${
+                        showInChatSearch
+                          ? 'text-[#00a884] bg-[#00a884]/15'
+                          : isDarkChat
+                            ? 'text-[#aebac1] hover:text-white hover:bg-[#2a3942]'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/80'
                       }`}
                       title="Search in chat"
                     >
                       <Search className="w-4 h-4" />
                     </button>
 
-                    {/* WhatsApp 3-Dots More Options Menu */}
+                    {/* WhatsApp 3-Dots Options Menu */}
                     <div className="relative">
                       <button
                         type="button"
                         onClick={() => setShowChatMenu(!showChatMenu)}
-                        className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
-                        title="More chat options"
+                        className={`p-2 sm:p-2.5 rounded-full transition-colors cursor-pointer ${
+                          isDarkChat
+                            ? 'text-[#aebac1] hover:text-white hover:bg-[#2a3942]'
+                            : 'text-slate-700 hover:text-slate-900 hover:bg-slate-200/80'
+                        }`}
+                        title="More options"
+                        aria-label="More chat options"
                       >
-                        <MoreVertical className="w-4 h-4" />
+                        <MoreVertical className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
                       </button>
 
                       {showChatMenu && (
-                        <div className="absolute right-0 top-11 z-30 w-48 bg-slate-850 border border-slate-700 rounded-2xl p-1.5 shadow-2xl backdrop-blur-md animate-in fade-in zoom-in-95 space-y-0.5">
+                        <div
+                          className={`absolute right-0 top-11 z-40 w-56 rounded-2xl p-1.5 shadow-2xl border animate-in fade-in zoom-in-95 space-y-0.5 ${
+                            isDarkChat
+                              ? 'bg-[#233138] border-[#374650] text-[#e9edef]'
+                              : 'bg-white border-slate-200 text-slate-800'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowInfoDrawer(true);
+                              setShowChatMenu(false);
+                            }}
+                            className={`w-full px-3 py-2 text-left text-xs font-bold rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-[#182229]' : 'hover:bg-slate-100'
+                            }`}
+                          >
+                            <Info className="w-4 h-4 text-[#00a884]" />
+                            <span>Contact & Hostel Info</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleToggleChatTheme();
+                              setShowChatMenu(false);
+                            }}
+                            className={`w-full px-3 py-2 text-left text-xs font-bold rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-[#182229]' : 'hover:bg-slate-100'
+                            }`}
+                          >
+                            {isDarkChat ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-indigo-500" />}
+                            <span>{isDarkChat ? 'Light Mode' : 'Dark Mode'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowBookTourModal(true);
+                              setShowChatMenu(false);
+                            }}
+                            className={`w-full px-3 py-2 text-left text-xs font-bold rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-[#182229]' : 'hover:bg-slate-100'
+                            }`}
+                          >
+                            <Calendar className="w-4 h-4 text-[#00a884]" />
+                            <span>Book Inspection Tour</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleSendGatePasscode();
+                              setShowChatMenu(false);
+                            }}
+                            className={`w-full px-3 py-2 text-left text-xs font-bold rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-[#182229]' : 'hover:bg-slate-100'
+                            }`}
+                          >
+                            <Key className="w-4 h-4 text-amber-500" />
+                            <span>Generate Gate Passcode</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => {
                               setShowInChatSearch(true);
                               setShowChatMenu(false);
                             }}
-                            className="w-full px-3 py-2 text-left text-xs font-bold text-slate-200 hover:text-white hover:bg-slate-800 rounded-xl flex items-center gap-2 transition-colors cursor-pointer"
+                            className={`w-full px-3 py-2 text-left text-xs font-bold rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-[#182229]' : 'hover:bg-slate-100'
+                            }`}
                           >
-                            <Search className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Search in Chat</span>
+                            <Search className="w-4 h-4 text-sky-500" />
+                            <span>Search Messages</span>
                           </button>
 
-                          {/* Clear Chat Option */}
+                          {activeConversationId && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleTogglePinConversation(activeConversationId);
+                                  setShowChatMenu(false);
+                                }}
+                                className={`w-full px-3 py-2 text-left text-xs font-bold rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                                  isDarkChat ? 'hover:bg-[#182229]' : 'hover:bg-slate-100'
+                                }`}
+                              >
+                                <Pin className="w-4 h-4 text-[#00a884]" />
+                                <span>{pinnedConvIds.includes(activeConversationId) ? 'Unpin Chat' : 'Pin Chat'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleToggleMuteConversation(activeConversationId);
+                                  setShowChatMenu(false);
+                                }}
+                                className={`w-full px-3 py-2 text-left text-xs font-bold rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                                  isDarkChat ? 'hover:bg-[#182229]' : 'hover:bg-slate-100'
+                                }`}
+                              >
+                                <BellOff className="w-4 h-4 text-amber-500" />
+                                <span>{mutedConvIds.includes(activeConversationId) ? 'Unmute Notifications' : 'Mute Notifications'}</span>
+                              </button>
+                            </>
+                          )}
+
+                          <div className={`border-t my-1 ${isDarkChat ? 'border-[#374650]' : 'border-slate-200'}`} />
+
                           <button
                             type="button"
                             onClick={() => {
@@ -1908,13 +2662,14 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                               });
                               setShowChatMenu(false);
                             }}
-                            className="w-full px-3 py-2 text-left text-xs font-bold text-amber-300 hover:text-amber-200 hover:bg-amber-950/40 rounded-xl flex items-center gap-2 transition-colors cursor-pointer"
+                            className={`w-full px-3 py-2 text-left text-xs font-bold text-amber-500 rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-amber-950/30' : 'hover:bg-amber-50'
+                            }`}
                           >
-                            <Trash2 className="w-3.5 h-3.5 text-amber-400" />
+                            <Trash2 className="w-4 h-4" />
                             <span>Clear Chat</span>
                           </button>
 
-                          {/* Delete Entire Conversation Option */}
                           <button
                             type="button"
                             onClick={() => {
@@ -1925,13 +2680,13 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                               });
                               setShowChatMenu(false);
                             }}
-                            className="w-full px-3 py-2 text-left text-xs font-bold text-rose-400 hover:text-rose-300 hover:bg-rose-950/40 rounded-xl flex items-center gap-2 transition-colors cursor-pointer"
+                            className={`w-full px-3 py-2 text-left text-xs font-bold text-rose-500 rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-rose-950/30' : 'hover:bg-rose-50'
+                            }`}
                           >
-                            <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                            <Trash2 className="w-4 h-4" />
                             <span>Delete Conversation</span>
                           </button>
-
-                          <div className="border-t border-slate-750 my-1" />
 
                           <button
                             type="button"
@@ -1939,9 +2694,11 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                               setReportModalOpen(true);
                               setShowChatMenu(false);
                             }}
-                            className="w-full px-3 py-2 text-left text-xs font-bold text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-xl flex items-center gap-2 transition-colors cursor-pointer"
+                            className={`w-full px-3 py-2 text-left text-xs font-bold text-rose-500 rounded-xl flex items-center gap-2.5 cursor-pointer ${
+                              isDarkChat ? 'hover:bg-rose-950/30' : 'hover:bg-rose-50'
+                            }`}
                           >
-                            <Flag className="w-3.5 h-3.5" />
+                            <Flag className="w-4 h-4" />
                             <span>Report User</span>
                           </button>
                         </div>
@@ -1950,23 +2707,31 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   </div>
                 </div>
 
-                {/* WhatsApp In-Chat Search Bar */}
+                {/* In-Chat Search Bar */}
                 {showInChatSearch && (
-                  <div className="px-3 py-2 bg-slate-800/90 border border-slate-700/80 rounded-2xl flex items-center gap-2 shadow-inner animate-in slide-in-from-top-2">
-                    <Search className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <div
+                    className={`px-3 py-2 rounded-full flex items-center gap-2 border animate-in slide-in-from-top-2 ${
+                      isDarkChat
+                        ? 'bg-[#111b21] border-[#2a3942] text-white'
+                        : 'bg-white border-slate-300 text-slate-900'
+                    }`}
+                  >
+                    <Search className="w-4 h-4 text-[#00a884] shrink-0" />
                     <input
                       type="text"
                       value={inChatSearchQuery}
                       onChange={(e) => setInChatSearchQuery(e.target.value)}
                       placeholder="Search messages in this chat..."
-                      className="flex-1 bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                      className={`flex-1 bg-transparent text-xs focus:outline-none ${
+                        isDarkChat ? 'text-white placeholder:text-[#8696a0]' : 'text-slate-900 placeholder:text-slate-400'
+                      }`}
                       autoFocus
                     />
                     {inChatSearchQuery && (
                       <button
                         type="button"
                         onClick={() => setInChatSearchQuery('')}
-                        className="p-1 text-slate-400 hover:text-white"
+                        className="p-1 text-slate-400 hover:text-emerald-500"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -1977,21 +2742,27 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                         setShowInChatSearch(false);
                         setInChatSearchQuery('');
                       }}
-                      className="text-[11px] font-bold text-slate-400 hover:text-white px-2 py-0.5 rounded-lg hover:bg-slate-700"
+                      className="text-[11px] font-bold text-[#00a884] px-2 py-0.5 rounded-full cursor-pointer"
                     >
                       Done
                     </button>
                   </div>
                 )}
 
-                {/* Property Compact Bar */}
-                {activeDetail.conversation?.property && (
-                  <div className="p-2 bg-slate-800/80 rounded-2xl border border-slate-700/60 flex items-center justify-between gap-3 text-xs shadow-inner">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                {/* Compact Collapsible Hostel Context Strip */}
+                {activeDetail.conversation?.property && showMobilePropertyBar && (
+                  <div
+                    className={`px-2.5 py-1.5 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+                      isDarkChat
+                        ? 'bg-[#111b21]/85 border-[#2a3942]'
+                        : 'bg-white/95 border-slate-200/90 shadow-2xs'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
                       <img
                         src={getMediaUrl(activeDetail.conversation.property.coverImage) || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?w=600'}
                         alt={activeDetail.conversation.property.title || 'Hostel Accommodation'}
-                        className="w-9 h-9 rounded-xl object-cover shrink-0 cursor-pointer hover:opacity-90 active:scale-95 transition-all"
+                        className="w-8 h-8 rounded-xl object-cover shrink-0 cursor-pointer"
                         onClick={() => {
                           const cover = getMediaUrl(activeDetail.conversation.property.coverImage) || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=85';
                           setFullScreenImage({
@@ -2000,27 +2771,27 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                             subtitle: `${activeDetail.conversation.property.areaName || 'LAUTECH Area'} • ${formatNaira(activeDetail.conversation.property.rentAmount || 0)}/yr`
                           });
                         }}
-                        title="Click to view full-resolution photo"
                       />
                       <div className="min-w-0">
-                        <p className="font-bold text-white truncate">
+                        <p className={`font-bold text-[11px] sm:text-xs truncate ${isDarkChat ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
                           🏢 {activeDetail.conversation.property.title || 'Hostel Accommodation'}
                         </p>
-                        <p className="text-[10px] text-slate-400 truncate">
-                          📍 {activeDetail.conversation.property.areaName || 'LAUTECH Area'} ({formatDistance(activeDetail.conversation.property.distanceFromCampusKm || 0.5)}) •{' '}
-                          <strong className="text-emerald-400 font-black">{formatNaira(activeDetail.conversation.property.rentAmount || 0)}/yr</strong>
+                        <p className={`text-[10px] truncate ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                          📍 {activeDetail.conversation.property.areaName || 'LAUTECH Area'} •{' '}
+                          <strong className="text-[#00a884] font-black">{formatNaira(activeDetail.conversation.property.rentAmount || 0)}/yr</strong>
                         </p>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
+                        type="button"
                         onClick={() => setShowInspectionDetailsModal(true)}
-                        className="px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:text-white bg-emerald-950/80 hover:bg-emerald-900/80 border border-emerald-500/40 rounded-xl flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
-                        title="View Verified Physical Inspection Details"
+                        className="px-2 py-1 text-[10px] font-bold text-[#00a884] bg-[#00a884]/15 hover:bg-[#00a884]/25 rounded-full flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                        title="Inspection Audit"
                       >
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Inspect Details</span>
+                        <ShieldCheck className="w-3 h-3" />
+                        <span className="hidden sm:inline">Inspect</span>
                       </button>
 
                       {onViewOnMap && (
@@ -2030,37 +2801,74 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                             const addr = activeDetail.conversation?.property?.address || activeDetail.conversation?.property?.areaName || '';
                             onViewOnMap(addr);
                           }}
-                          className="px-2.5 py-1 text-[11px] font-bold text-sky-300 hover:text-white bg-sky-950/80 hover:bg-sky-900/80 border border-sky-500/40 rounded-xl flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
-                          title="View Location on Google Maps"
+                          className="px-2 py-1 text-[10px] font-bold text-sky-500 bg-sky-500/15 hover:bg-sky-500/25 rounded-full flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          title="Google Map"
                         >
-                          <MapPin className="w-3.5 h-3.5 text-sky-400" />
-                          <span>Google Map</span>
+                          <MapPin className="w-3 h-3" />
+                          <span className="hidden sm:inline">Map</span>
                         </button>
                       )}
 
                       {onSelectProperty && activeDetail.conversation.property.id && (
                         <button
+                          type="button"
                           onClick={() => onSelectProperty(activeDetail.conversation.property.id)}
-                          className="px-2 py-1 text-[11px] font-bold text-slate-300 hover:text-white bg-slate-700 hover:bg-slate-600 rounded-xl flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
+                          className={`p-1.5 rounded-full cursor-pointer ${
+                            isDarkChat ? 'bg-[#2a3942] text-slate-200 hover:bg-[#374650]' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          }`}
                           title="View Full Listing"
                         >
-                          <Eye className="w-3.5 h-3.5 text-slate-300" />
+                          <Eye className="w-3.5 h-3.5" />
                         </button>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => setShowMobilePropertyBar(false)}
+                        className={`sm:hidden p-1 rounded-full ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-400'}`}
+                        title="Hide property strip"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 )}
               </div>
 
-              {/* MESSAGES FEED CONTAINER (Scroll strictly contained here!) */}
+              {/* MESSAGES FEED CONTAINER (Authentic WhatsApp Wallpaper + Scroll Contained) */}
               <div
                 ref={messagesContainerRef}
-                className="flex-1 p-3 sm:p-5 overflow-y-auto space-y-3.5 bg-gradient-to-b from-slate-950 via-slate-900 to-slate-950"
+                onScroll={handleMessagesScroll}
+                onClick={() => {
+                  if (showChatMenu) setShowChatMenu(false);
+                  if (showAttachmentSheet) setShowAttachmentSheet(false);
+                  if (showEmojiPicker) setShowEmojiPicker(false);
+                }}
+                style={getWallpaperStyle(chatTheme, chatWallpaper)}
+                className="flex-1 px-2.5 sm:px-5 py-3 sm:py-4 overflow-y-auto space-y-2.5 relative"
               >
+                {/* WhatsApp End-to-End Privacy Notice Chip */}
+                {!messagesLoading && (
+                  <div className="flex justify-center pb-1">
+                    <div
+                      className={`px-3 py-1 rounded-xl text-[10px] font-semibold text-center max-w-sm flex items-center gap-1.5 shadow-2xs ${
+                        isDarkChat
+                          ? 'bg-[#182229]/95 text-[#ffd279] border border-[#2a3942]/80'
+                          : 'bg-[#fff5c4]/95 text-[#54656f] border border-amber-200/80'
+                      }`}
+                    >
+                      <Lock className="w-3 h-3 shrink-0" />
+                      <span>Messages & calls are private to this verified Hostel Ease thread.</span>
+                    </div>
+                  </div>
+                )}
+
                 {messagesLoading && (!activeDetail.messages || activeDetail.messages.length === 0) ? (
                   <div className="py-20 text-center space-y-2">
-                    <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
-                    <p className="text-xs text-slate-400 font-bold">Loading message history...</p>
+                    <div className="w-6 h-6 border-2 border-[#00a884] border-t-transparent rounded-full animate-spin mx-auto" />
+                    <p className={`text-xs font-bold ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-600'}`}>
+                      Loading message history...
+                    </p>
                   </div>
                 ) : (() => {
                   const filteredMessages = inChatSearchQuery.trim()
@@ -2070,14 +2878,16 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   if (inChatSearchQuery.trim() && filteredMessages.length === 0) {
                     return (
                       <div className="py-16 text-center space-y-3">
-                        <div className="w-12 h-12 bg-slate-800 rounded-full flex items-center justify-center mx-auto text-slate-400">
+                        <div className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto ${isDarkChat ? 'bg-[#202c33] text-[#8696a0]' : 'bg-white text-slate-500 shadow-xs'}`}>
                           <Search className="w-5 h-5" />
                         </div>
-                        <p className="text-xs font-bold text-slate-300">No messages match "{inChatSearchQuery}"</p>
+                        <p className={`text-xs font-bold ${isDarkChat ? 'text-[#e9edef]' : 'text-slate-700'}`}>
+                          No messages match "{inChatSearchQuery}"
+                        </p>
                         <button
                           type="button"
                           onClick={() => setInChatSearchQuery('')}
-                          className="px-3 py-1 bg-slate-800 text-emerald-400 hover:text-emerald-300 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                          className="px-3.5 py-1.5 bg-[#00a884] text-white rounded-full text-xs font-bold transition-colors cursor-pointer"
                         >
                           Clear search
                         </button>
@@ -2086,183 +2896,375 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   }
 
                   if (filteredMessages.length === 0) {
-                    const peerName = isStudent 
-                      ? (activeDetail.conversation?.provider?.name || 'Agent') 
+                    const peerName = isStudent
+                      ? (activeDetail.conversation?.provider?.name || 'Agent')
                       : (activeDetail.conversation?.student?.name || 'Student');
                     return (
-                      <div className="py-20 text-center space-y-2">
-                        <div className="w-12 h-12 bg-slate-800 text-slate-400 rounded-2xl flex items-center justify-center mx-auto mb-2">
-                          <MessageSquare className="w-6 h-6 text-emerald-400" />
+                      <div className="py-16 text-center space-y-2.5">
+                        <div className={`w-14 h-14 rounded-full flex items-center justify-center mx-auto shadow-sm ${isDarkChat ? 'bg-[#202c33] text-[#00a884]' : 'bg-white text-[#00a884]'}`}>
+                          <MessageSquare className="w-7 h-7" />
                         </div>
-                        <p className="text-sm font-bold text-white">No messages yet. Start the conversation with {peerName}</p>
-                        <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                          {isStudent 
-                            ? 'Ask about room availability, power, running water, caution fees, or schedule an inspection.' 
-                            : 'Reply to this student inquiry or send photos and details about the hostel accommodation.'}
+                        <p className={`text-sm font-black ${isDarkChat ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                          No messages yet. Start the conversation with {peerName}
+                        </p>
+                        <p className={`text-xs max-w-sm mx-auto ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-600'}`}>
+                          {isStudent
+                            ? 'Ask about room availability, power, running water, caution fees, start a call, or schedule an inspection.'
+                            : 'Reply to this student inquiry or send photos, documents, location pins, or start a call.'}
                         </p>
                       </div>
                     );
                   }
 
+                  let lastDateLabel = '';
+
                   return filteredMessages.map(msg => {
+                    const dateLabel = formatMessageDateDivider(msg.createdAt);
+                    const showDateDivider = Boolean(dateLabel && dateLabel !== lastDateLabel);
+                    if (dateLabel) lastDateLabel = dateLabel;
+
                     const isMe = Boolean(user?.id && msg.senderId === user.id) || Boolean(user?.email && (msg as any).senderEmail && (msg as any).senderEmail.toLowerCase() === user.email.toLowerCase());
                     const isAutoReply = Boolean(msg.metadata?.isAutoReply || msg.metadata?.automated);
                     const isImage = msg.messageType === 'IMAGE' || Boolean(msg.metadata?.imageUrl);
                     const isAudio = msg.messageType === 'AUDIO' || Boolean(msg.metadata?.audioDuration);
                     const isPasscode = msg.messageType === 'SNAP_PASSCODE' || Boolean(msg.metadata?.passcode);
+                    const isCallEvent = msg.messageType === 'CALL_EVENT' || Boolean(msg.metadata?.callType);
+                    const isLocation = msg.messageType === 'LOCATION' || Boolean(msg.metadata?.locationLabel);
+                    const isDocument = msg.messageType === 'DOCUMENT' || Boolean(msg.metadata?.documentName);
                     const isSystem = msg.messageType === 'SYSTEM_EVENT';
+                    const isStarred = activeStarredIds.includes(msg.id);
+                    const isForwarded = Boolean(msg.metadata?.forwarded);
                     const reactions = msg.metadata?.reactions || {};
+
+                    const dateDividerNode = showDateDivider ? (
+                      <div className="flex justify-center my-2.5">
+                        <span
+                          className={`px-3 py-1 rounded-xl text-[10px] font-bold shadow-2xs ${
+                            isDarkChat
+                              ? 'bg-[#182229] text-[#8696a0] border border-[#2a3942]/60'
+                              : 'bg-white/95 text-[#54656f] border border-slate-200/80'
+                          }`}
+                        >
+                          {dateLabel}
+                        </span>
+                      </div>
+                    ) : null;
 
                     if (isSystem) {
                       return (
-                        <div key={msg.id} className="flex justify-center my-2">
-                          <div className="px-3.5 py-1.5 bg-slate-800/90 rounded-2xl text-[11px] font-bold text-slate-300 max-w-md text-center flex items-center gap-1.5 shadow-md border border-slate-700">
-                            <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                            <span>{msg.content}</span>
+                        <React.Fragment key={msg.id}>
+                          {dateDividerNode}
+                          <div className="flex justify-center my-2">
+                            <div
+                              className={`px-3.5 py-1.5 rounded-2xl text-[11px] font-bold max-w-md text-center flex items-center gap-1.5 shadow-xs border ${
+                                isDarkChat
+                                  ? 'bg-[#182229] text-[#aebac1] border-[#2a3942]'
+                                  : 'bg-white/95 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              <Info className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
+                              <span>{msg.content}</span>
+                            </div>
                           </div>
-                        </div>
+                        </React.Fragment>
                       );
                     }
 
-                    const senderLabel = isAutoReply
-                      ? '🤖 Hostel Ease Automated Assistant'
-                      : isMe
-                      ? 'You'
-                      : (msg.senderRole === 'PROVIDER' || (msg.senderRole as string) === 'AGENT' || (msg.senderRole as string) === 'LANDLORD')
-                      ? `🏡 Agent: ${activeDetail.conversation?.provider?.name || 'Agent'}`
-                      : `🎓 Student: ${activeDetail.conversation?.student?.name || 'Student'}`;
-
                     const isSwipingThis = swipingMessageId === msg.id;
 
+                    // Authentic WhatsApp Bubble Surface Colors
+                    const bubbleSurfaceClass = isMe
+                      ? isDarkChat
+                        ? 'bg-[#005c4b] text-[#e9edef] rounded-2xl rounded-tr-xs shadow-md'
+                        : 'bg-[#d9fdd3] text-[#111b21] rounded-2xl rounded-tr-xs shadow-sm border border-emerald-200/60'
+                      : isDarkChat
+                        ? 'bg-[#202c33] text-[#e9edef] rounded-2xl rounded-tl-xs shadow-md border border-[#2a3942]/70'
+                        : 'bg-white text-[#111b21] rounded-2xl rounded-tl-xs shadow-sm border border-slate-200/70';
+
                     return (
-                      <div
-                        key={msg.id}
-                        onMouseEnter={() => setHoveredMessageId(msg.id)}
-                        onMouseLeave={() => setHoveredMessageId(null)}
-                        onTouchStart={(e) => {
-                          setTouchStartX(e.touches[0].clientX);
-                          setSwipingMessageId(msg.id);
-                        }}
-                        onTouchMove={(e) => {
-                          if (touchStartX !== null) {
-                            const diff = e.touches[0].clientX - touchStartX;
-                            if (diff > 0 && diff < 80) {
-                              setSwipeOffset(diff);
+                      <React.Fragment key={msg.id}>
+                        {dateDividerNode}
+                        <div
+                          onMouseEnter={() => setHoveredMessageId(msg.id)}
+                          onMouseLeave={() => setHoveredMessageId(null)}
+                          onTouchStart={(e) => {
+                            setTouchStartX(e.touches[0].clientX);
+                            setSwipingMessageId(msg.id);
+                          }}
+                          onTouchMove={(e) => {
+                            if (touchStartX !== null) {
+                              const diff = e.touches[0].clientX - touchStartX;
+                              if (diff > 0 && diff < 80) {
+                                setSwipeOffset(diff);
+                              }
                             }
-                          }
-                        }}
-                        onTouchEnd={() => {
-                          if (swipeOffset > 35) {
-                            setReplyingToMessage(msg);
-                            onShowToast(`Replying to ${msg.senderRole === 'PROVIDER' ? 'Agent' : 'Student'}`, 'info');
-                            inputRef.current?.focus();
-                          }
-                          setTouchStartX(null);
-                          setSwipingMessageId(null);
-                          setSwipeOffset(0);
-                        }}
-                        style={{
-                          transform: isSwipingThis && swipeOffset > 0 ? `translateX(${swipeOffset}px)` : undefined,
-                          transition: isSwipingThis ? 'none' : 'transform 0.2s ease-out'
-                        }}
-                        className={`flex flex-col relative group ${isMe ? 'items-end' : 'items-start'}`}
-                      >
-                        {/* Sender Label */}
-                        <span className="text-[9px] font-black text-slate-500 px-1 mb-0.5">
-                          {senderLabel}
-                        </span>
+                          }}
+                          onTouchEnd={() => {
+                            if (swipeOffset > 35) {
+                              setReplyingToMessage(msg);
+                              onShowToast(`Replying to ${msg.senderRole === 'PROVIDER' ? 'Agent' : 'Student'}`, 'info');
+                              inputRef.current?.focus();
+                            }
+                            setTouchStartX(null);
+                            setSwipingMessageId(null);
+                            setSwipeOffset(0);
+                          }}
+                          style={{
+                            transform: isSwipingThis && swipeOffset > 0 ? `translateX(${swipeOffset}px)` : undefined,
+                            transition: isSwipingThis ? 'none' : 'transform 0.2s ease-out'
+                          }}
+                          className={`flex flex-col relative group ${isMe ? 'items-end' : 'items-start'}`}
+                        >
+                          {/* Floating WhatsApp Tapback & Action Bar (Hover on Desktop, Tap Bubble on Mobile!) */}
+                          {hoveredMessageId === msg.id && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className={`mb-1 z-20 flex items-center gap-0.5 sm:gap-1 rounded-full px-2 py-1 shadow-xl border backdrop-blur-md animate-in zoom-in-95 duration-100 max-w-full overflow-x-auto scrollbar-none ${
+                                isDarkChat
+                                  ? 'bg-[#233138]/98 border-[#374650] text-[#e9edef]'
+                                  : 'bg-white/98 border-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {TAPBACK_EMOJIS.slice(0, 6).map(emoji => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={() => {
+                                    handleToggleReaction(msg.id, emoji);
+                                    setHoveredMessageId(null);
+                                  }}
+                                  className="hover:scale-125 transition-transform text-sm px-1 py-0.5 cursor-pointer"
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
 
-                        {/* Floating Snapchat / iMessage Tapback Reaction & Quick Reply Bar */}
-                        {hoveredMessageId === msg.id && (
-                          <div className={`absolute -top-7 z-10 flex items-center gap-1 bg-slate-850/95 border border-slate-700/80 rounded-full px-2 py-1 shadow-2xl backdrop-blur-md animate-in zoom-in-95 duration-100 ${
-                            isMe ? 'right-0' : 'left-0'
-                          }`}>
-                            {TAPBACK_EMOJIS.map(emoji => (
+                              <div className={`w-px h-4 mx-0.5 ${isDarkChat ? 'bg-[#374650]' : 'bg-slate-200'}`} />
+
+                              {/* Reply */}
                               <button
-                                key={emoji}
-                                onClick={() => handleToggleReaction(msg.id, emoji)}
-                                className="hover:scale-125 transition-transform text-xs p-0.5 cursor-pointer"
+                                type="button"
+                                onClick={() => {
+                                  setReplyingToMessage(msg);
+                                  setHoveredMessageId(null);
+                                  inputRef.current?.focus();
+                                }}
+                                className="px-2 py-0.5 text-[10px] font-bold text-[#00a884] hover:bg-[#00a884]/15 rounded-full cursor-pointer whitespace-nowrap"
+                                title="Reply"
                               >
-                                {emoji}
+                                ↩ Reply
                               </button>
-                            ))}
 
-                            <div className="w-px h-3.5 bg-slate-700 mx-0.5" />
+                              {/* Star */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleToggleStarMessage(msg.id);
+                                  setHoveredMessageId(null);
+                                }}
+                                className={`p-1 rounded-full cursor-pointer ${isStarred ? 'text-amber-400' : 'hover:text-amber-400'}`}
+                                title={isStarred ? 'Unstar message' : 'Star message'}
+                              >
+                                <Star className={`w-3.5 h-3.5 ${isStarred ? 'fill-current' : ''}`} />
+                              </button>
 
-                            {/* 1-Click Desktop Reply Action */}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setReplyingToMessage(msg);
-                                inputRef.current?.focus();
-                              }}
-                              className="px-2 py-0.5 text-[10px] font-bold text-emerald-400 hover:text-emerald-300 hover:bg-slate-750 rounded-full flex items-center gap-1 transition-colors cursor-pointer"
-                              title="Swipe or click to reply"
+                              {/* Copy */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleCopyMessageText(msg.content);
+                                  setHoveredMessageId(null);
+                                }}
+                                className="p-1 rounded-full hover:text-[#00a884] cursor-pointer"
+                                title="Copy text"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                              </button>
+
+                              {/* Forward */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setForwardingMessage(msg);
+                                  setHoveredMessageId(null);
+                                }}
+                                className="p-1 rounded-full hover:text-sky-500 cursor-pointer"
+                                title="Forward message"
+                              >
+                                <Forward className="w-3.5 h-3.5" />
+                              </button>
+
+                              {/* Delete */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteModal({
+                                    type: 'DELETE_MESSAGE',
+                                    messageId: msg.id,
+                                    targetName: isAudio ? 'voice note' : 'message'
+                                  });
+                                  setHoveredMessageId(null);
+                                }}
+                                className="p-1 text-rose-500 hover:bg-rose-500/15 rounded-full cursor-pointer"
+                                title="Delete message"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+
+                          {/* WhatsApp Message Bubble Row */}
+                          <div className="flex items-center gap-1.5 max-w-[88%] sm:max-w-[76%]">
+                            <div
+                              onClick={() => setHoveredMessageId(prev => (prev === msg.id ? null : msg.id))}
+                              className={`px-3 py-2 sm:px-3.5 sm:py-2.5 text-[13px] font-normal space-y-1.5 relative cursor-pointer ${bubbleSurfaceClass}`}
                             >
-                              <span>↩️ Reply</span>
-                            </button>
+                              {/* Forwarded Label */}
+                              {isForwarded && (
+                                <div className={`flex items-center gap-1 text-[10px] italic font-semibold ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                                  <Forward className="w-3 h-3" />
+                                  <span>Forwarded</span>
+                                </div>
+                              )}
 
-                            <div className="w-px h-3.5 bg-slate-700 mx-0.5" />
+                              {/* QUOTED / REPLIED MESSAGE PREVIEW PILL */}
+                              {msg.metadata?.replyToText && (
+                                <div
+                                  className={`p-2 rounded-xl border-l-4 border-[#00a884] text-[11px] mb-1 space-y-0.5 ${
+                                    isDarkChat ? 'bg-black/25' : 'bg-black/5'
+                                  }`}
+                                >
+                                  <span className="font-black text-[10px] text-[#00a884] flex items-center gap-1">
+                                    <span>{msg.metadata.replyToSender === 'PROVIDER' ? 'Agent' : 'Student'}</span>
+                                  </span>
+                                  <p className="truncate opacity-85 text-[11px]">
+                                    {msg.metadata.replyToText}
+                                  </p>
+                                </div>
+                              )}
 
-                            {/* Delete Message Action in Hover Menu */}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setConfirmDeleteModal({
-                                  type: 'DELETE_MESSAGE',
-                                  messageId: msg.id,
-                                  targetName: isAudio ? 'voice note' : 'message'
-                                });
-                              }}
-                              className="px-1.5 py-0.5 text-[10px] font-bold text-rose-400 hover:text-rose-300 hover:bg-rose-950/50 rounded-full flex items-center gap-0.5 transition-colors cursor-pointer"
-                              title="Delete message"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          </div>
-                        )}
+                              {/* 0A. WHATSAPP VOICE / VIDEO CALL EVENT CARD */}
+                              {isCallEvent && (
+                                <div
+                                  className={`p-2.5 rounded-xl border flex items-center gap-3 min-w-[210px] ${
+                                    isDarkChat
+                                      ? 'bg-black/20 border-white/10'
+                                      : 'bg-black/5 border-black/10'
+                                  }`}
+                                >
+                                  <div
+                                    className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+                                      msg.metadata?.callStatus === 'MISSED'
+                                        ? 'bg-rose-500/20 text-rose-500'
+                                        : 'bg-[#00a884]/20 text-[#00a884]'
+                                    }`}
+                                  >
+                                    {msg.metadata?.callType === 'VIDEO' ? (
+                                      <Video className="w-4 h-4" />
+                                    ) : msg.metadata?.callStatus === 'MISSED' ? (
+                                      <PhoneMissed className="w-4 h-4" />
+                                    ) : (
+                                      <PhoneCall className="w-4 h-4" />
+                                    )}
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <p className="text-xs font-black truncate">
+                                      {msg.metadata?.callType === 'VIDEO' ? 'HD Video Call' : 'Voice Call'}
+                                    </p>
+                                    <p className={`text-[10px] font-semibold ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-600'}`}>
+                                      {msg.metadata?.callStatus === 'COMPLETED'
+                                        ? `Duration: ${Math.floor((msg.metadata?.callDurationSeconds || 0) / 60)}m ${(msg.metadata?.callDurationSeconds || 0) % 60}s`
+                                        : msg.metadata?.callStatus === 'MISSED'
+                                          ? 'No answer'
+                                          : 'Cancelled'}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleStartCall(msg.metadata?.callType === 'VIDEO' ? 'VIDEO' : 'VOICE');
+                                    }}
+                                    className="px-2.5 py-1 rounded-full bg-[#00a884] hover:bg-emerald-500 text-white text-[10px] font-black cursor-pointer shrink-0"
+                                  >
+                                    Call Back
+                                  </button>
+                                </div>
+                              )}
 
-                        {/* WhatsApp Message Bubble Row with Left-Side Delete Button */}
-                        <div className={`flex items-center gap-1.5 max-w-full ${isMe ? 'flex-row' : 'flex-row'}`}>
-                          {/* WhatsApp Left-side Delete Button */}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDeleteModal({
-                                type: 'DELETE_MESSAGE',
-                                messageId: msg.id,
-                                targetName: isAudio ? 'voice note' : 'message'
-                              });
-                            }}
-                            className={`p-1.5 rounded-full transition-all cursor-pointer shrink-0 opacity-70 sm:opacity-0 group-hover:opacity-100 hover:scale-110 ${
-                              isAudio ? 'text-rose-400 hover:bg-rose-950/60' : 'text-slate-500 hover:text-rose-400 hover:bg-rose-950/40'
-                            }`}
-                            title={isAudio ? 'Delete voice note' : 'Delete message'}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                              {/* 0B. WHATSAPP LOCATION PIN CARD */}
+                              {isLocation && (
+                                <div
+                                  className={`rounded-xl overflow-hidden border min-w-[220px] max-w-[280px] ${
+                                    isDarkChat ? 'bg-[#111b21] border-[#2a3942]' : 'bg-white border-slate-200'
+                                  }`}
+                                >
+                                  <div className="h-24 bg-gradient-to-br from-emerald-600/30 via-sky-600/25 to-teal-700/30 relative flex items-center justify-center">
+                                    <div className="w-10 h-10 rounded-full bg-rose-500 text-white flex items-center justify-center shadow-lg">
+                                      <MapPin className="w-5 h-5" />
+                                    </div>
+                                    <span className="absolute bottom-1.5 right-2 px-2 py-0.5 rounded-full bg-black/55 text-white text-[9px] font-bold">
+                                      LAUTECH Pin
+                                    </span>
+                                  </div>
+                                  <div className="p-2.5 space-y-1.5">
+                                    <p className={`text-xs font-black truncate ${isDarkChat ? 'text-white' : 'text-slate-900'}`}>
+                                      {msg.metadata?.locationLabel || 'Shared Location'}
+                                    </p>
+                                    <p className={`text-[10px] line-clamp-2 ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                                      {msg.metadata?.locationAddress || 'LAUTECH Area, Ogbomoso'}
+                                    </p>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const addr = msg.metadata?.locationAddress || msg.metadata?.locationLabel || 'LAUTECH Ogbomoso';
+                                        if (onViewOnMap) {
+                                          onViewOnMap(addr);
+                                        } else {
+                                          window.open(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`, '_blank');
+                                        }
+                                      }}
+                                      className="w-full py-1.5 rounded-lg bg-[#00a884] hover:bg-emerald-500 text-white text-[10px] font-black flex items-center justify-center gap-1 cursor-pointer"
+                                    >
+                                      <Navigation className="w-3 h-3" />
+                                      <span>Open in Maps</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
 
-                          {/* Message Bubble */}
-                          <div
-                            className={`p-3.5 rounded-3xl text-xs font-medium space-y-2 shadow-lg relative ${
-                              isMe
-                                ? 'bg-gradient-to-br from-emerald-600 to-teal-700 text-white rounded-tr-xs'
-                                : 'bg-slate-800/90 text-white border border-slate-700/80 rounded-tl-xs'
-                            }`}
-                          >
-                            {/* QUOTED / REPLIED MESSAGE PREVIEW PILL */}
-                            {msg.metadata?.replyToText && (
-                              <div className="p-2.5 rounded-2xl bg-black/35 border-l-2 border-emerald-400 text-[11px] mb-1.5 space-y-0.5">
-                                <span className="font-black text-[10px] text-emerald-300 flex items-center gap-1 uppercase tracking-wider">
-                                  <span>↩ Quoting</span>
-                                  <span>{msg.metadata.replyToSender === 'PROVIDER' ? 'Agent' : 'Student'}</span>
-                                </span>
-                                <p className="truncate opacity-90 text-[11px] italic font-normal">
-                                  "{msg.metadata.replyToText}"
-                                </p>
-                              </div>
-                            )}
+                              {/* 0C. WHATSAPP DOCUMENT ATTACHMENT CARD */}
+                              {isDocument && (
+                                <div
+                                  className={`p-2.5 rounded-xl border flex items-center gap-2.5 min-w-[210px] ${
+                                    isDarkChat ? 'bg-black/25 border-white/10' : 'bg-black/5 border-black/10'
+                                  }`}
+                                >
+                                  <div className="w-10 h-10 rounded-xl bg-sky-500/20 text-sky-500 flex items-center justify-center shrink-0">
+                                    <FileText className="w-5 h-5" />
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <p className="text-xs font-bold truncate">
+                                      {msg.metadata?.documentName || 'Document'}
+                                    </p>
+                                    <p className={`text-[10px] ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                                      {msg.metadata?.documentSize || 'Attachment'}
+                                    </p>
+                                  </div>
+                                  {msg.metadata?.documentUrl && (
+                                    <a
+                                      href={msg.metadata.documentUrl}
+                                      download={msg.metadata.documentName || 'document'}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="p-2 rounded-full bg-[#00a884]/20 text-[#00a884] hover:bg-[#00a884] hover:text-white transition-colors shrink-0"
+                                      title="Download document"
+                                    >
+                                      <Download className="w-4 h-4" />
+                                    </a>
+                                  )}
+                                </div>
+                              )}
 
                             {/* 1. PHOTO SNAP MESSAGE */}
                             {isImage && msg.metadata?.imageUrl && (
@@ -2438,100 +3440,127 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                               </div>
                             )}
 
-                            {/* 4. REGULAR TEXT CONTENT */}
-                            {!isImage && !isAudio && !isPasscode && (
-                              <div className="space-y-1.5">
-                                {isAutoReply && (
-                                  <div className="flex items-center gap-1.5 pb-1 text-[10px] font-bold text-emerald-300 border-b border-emerald-500/20">
-                                    <Sparkles className="w-3 h-3 text-emerald-400" />
-                                    <span>Automated Acknowledgement</span>
-                                  </div>
-                                )}
-                                <p className="leading-relaxed whitespace-pre-wrap">{msg.content}</p>
-                                {onViewOnMap && /(?:no\.?\s*\d+|street|avenue|road|close|crescent|lane|ibadan|ogbomoso|oluyole|bodija|olubere|under-?g|adenike|stadium)/i.test(msg.content) && (
-                                  <div className="pt-1">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        let addr = msg.content;
-                                        const match = addr.match(/(?:address(?:\s+is)?[:\s]+)?(no\.?\s*\d+[^,\n.]+(?:,[^,\n.]+)*)/i);
-                                        if (match && match[1]) {
-                                          addr = match[1].trim();
-                                        }
-                                        onViewOnMap(addr);
-                                      }}
-                                      className={`px-2.5 py-1 text-[10px] font-bold rounded-xl flex items-center gap-1.5 border transition-all cursor-pointer shadow-xs ${
-                                        isMe 
-                                          ? 'bg-emerald-800/80 text-emerald-100 border-emerald-400/40 hover:bg-emerald-700' 
-                                          : 'bg-sky-950/80 text-sky-200 border-sky-500/40 hover:bg-sky-900/90'
-                                      }`}
-                                      title="Open and track this address on Google Maps"
-                                    >
-                                      <MapPin className="w-3 h-3 text-sky-400 shrink-0" />
-                                      <span>Locate on Google Maps 🗺️</span>
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            )}
+                              {/* 4. REGULAR TEXT CONTENT */}
+                              {!isImage && !isAudio && !isPasscode && !isCallEvent && !isLocation && !isDocument && (
+                                <div className="space-y-1.5">
+                                  {isAutoReply && (
+                                    <div className="flex items-center gap-1.5 pb-1 text-[10px] font-bold text-[#00a884] border-b border-[#00a884]/20">
+                                      <Sparkles className="w-3 h-3" />
+                                      <span>Automated Acknowledgement</span>
+                                    </div>
+                                  )}
+                                  <p className="leading-relaxed whitespace-pre-wrap break-words">{msg.content}</p>
+                                  {onViewOnMap && /(?:no\.?\s*\d+|street|avenue|road|close|crescent|lane|ibadan|ogbomoso|oluyole|bodija|olubere|under-?g|adenike|stadium)/i.test(msg.content) && (
+                                    <div className="pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          let addr = msg.content;
+                                          const match = addr.match(/(?:address(?:\s+is)?[:\s]+)?(no\.?\s*\d+[^,\n.]+(?:,[^,\n.]+)*)/i);
+                                          if (match && match[1]) {
+                                            addr = match[1].trim();
+                                          }
+                                          onViewOnMap(addr);
+                                        }}
+                                        className={`px-2.5 py-1 text-[10px] font-bold rounded-full flex items-center gap-1.5 border transition-all cursor-pointer ${
+                                          isDarkChat
+                                            ? 'bg-black/25 text-sky-300 border-sky-400/30 hover:bg-black/40'
+                                            : 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                                        }`}
+                                        title="Open and track this address on Google Maps"
+                                      >
+                                        <MapPin className="w-3 h-3 shrink-0" />
+                                        <span>Locate on Google Maps 🗺️</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
 
-                            {/* Timestamp and Delivery Ticks (WhatsApp Cyan Checks when read, Spinner when sending, Retry when failed) */}
-                            <div className={`flex items-center justify-end gap-1.5 text-[9px] pt-0.5 ${isMe ? 'text-emerald-200' : 'text-slate-400'}`}>
-                              <span>
-                                {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                              </span>
-                              {msg.isSending ? (
-                                <span title="Sending...">
-                                  <Clock className="w-3 h-3 text-emerald-200/80 animate-spin" />
+                              {/* Timestamp, Star Badge & Authentic WhatsApp Blue Read Ticks */}
+                              <div
+                                className={`flex items-center justify-end gap-1 text-[10px] pt-0.5 ${
+                                  isMe
+                                    ? isDarkChat
+                                      ? 'text-[#ffffff99]'
+                                      : 'text-[#667781]'
+                                    : isDarkChat
+                                      ? 'text-[#8696a0]'
+                                      : 'text-[#667781]'
+                                }`}
+                              >
+                                {isStarred && <Star className="w-2.5 h-2.5 text-amber-400 fill-current" />}
+                                <span>
+                                  {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                                 </span>
-                              ) : msg.isFailed ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleRetrySendMessage(msg)}
-                                  className="flex items-center gap-0.5 text-rose-300 hover:text-white font-bold underline bg-rose-950/70 px-1 py-0.5 rounded cursor-pointer"
-                                  title="Failed to deliver. Click to retry."
-                                >
-                                  <AlertCircle className="w-3 h-3 text-rose-400" />
-                                  <span>Retry</span>
-                                </button>
-                              ) : isMe ? (
-                                <CheckCheck className={`w-3.5 h-3.5 ${msg.isRead ? 'text-cyan-400' : 'text-emerald-200'}`} />
-                              ) : null}
+                                {msg.isSending ? (
+                                  <span title="Sending...">
+                                    <Clock className="w-3 h-3 animate-spin opacity-75" />
+                                  </span>
+                                ) : msg.isFailed ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleRetrySendMessage(msg);
+                                    }}
+                                    className="flex items-center gap-0.5 text-rose-500 font-bold underline px-1 py-0.5 rounded cursor-pointer"
+                                    title="Failed to deliver. Click to retry."
+                                  >
+                                    <AlertCircle className="w-3 h-3" />
+                                    <span>Retry</span>
+                                  </button>
+                                ) : isMe ? (
+                                  <CheckCheck className={`w-3.5 h-3.5 ${msg.isRead ? 'text-[#53bdeb]' : 'opacity-70'}`} />
+                                ) : null}
+                              </div>
                             </div>
                           </div>
-                        </div>
 
-                        {/* Reaction Badges */}
-                        {Object.keys(reactions).length > 0 && (
-                          <div className={`flex items-center gap-1 mt-1 ${isMe ? 'justify-end' : 'justify-start'}`}>
-                            {Object.entries(reactions).map(([emoji, users]) => (
-                              <button
-                                key={emoji}
-                                onClick={() => handleToggleReaction(msg.id, emoji)}
-                                className="px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-[11px] flex items-center gap-1 shadow-md hover:bg-slate-700 transition-colors cursor-pointer"
-                              >
-                                <span>{emoji}</span>
-                                <span className="text-[10px] font-bold text-white">{users.length}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                          {/* Reaction Badges */}
+                          {Object.keys(reactions).length > 0 && (
+                            <div className={`flex items-center gap-1 -mt-1 z-10 ${isMe ? 'justify-end pr-2' : 'justify-start pl-2'}`}>
+                              {Object.entries(reactions).map(([emoji, users]) => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={() => handleToggleReaction(msg.id, emoji)}
+                                  className={`px-2 py-0.5 rounded-full border text-[11px] flex items-center gap-1 shadow-sm transition-colors cursor-pointer ${
+                                    isDarkChat
+                                      ? 'bg-[#202c33] border-[#2a3942] text-white hover:bg-[#2a3942]'
+                                      : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <span>{emoji}</span>
+                                  <span className="text-[10px] font-bold">{users.length}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </React.Fragment>
                     );
                   });
                 })()}
 
                 {/* Live "Agent is typing..." / "Student is typing..." indicator */}
                 {(isTyping || activeDetail.typingUser) && (
-                  <div className="flex items-center gap-2 text-slate-400 text-xs animate-in fade-in">
-                    <div className="w-7 h-7 rounded-xl bg-emerald-600 text-white font-black text-xs flex items-center justify-center shadow-md">
+                  <div className="flex items-center gap-2 text-xs animate-in fade-in">
+                    <div className="w-7 h-7 rounded-full bg-[#00a884] text-white font-black text-xs flex items-center justify-center shadow-sm">
                       {activeDetail.typingUser?.userName?.charAt(0) || (isStudent ? (activeDetail.conversation?.provider?.name?.charAt(0) || 'A') : (activeDetail.conversation?.student?.name?.charAt(0) || 'S'))}
                     </div>
-                    <div className="p-3 bg-slate-800 rounded-2xl rounded-tl-xs border border-slate-700 flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-bounce" />
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-bounce [animation-delay:0.2s]" />
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-bounce [animation-delay:0.4s]" />
-                      <span className="text-[11px] text-emerald-400 font-bold ml-1">
+                    <div
+                      className={`px-3.5 py-2.5 rounded-2xl rounded-tl-xs border flex items-center gap-1.5 shadow-sm ${
+                        isDarkChat
+                          ? 'bg-[#202c33] border-[#2a3942]'
+                          : 'bg-white border-slate-200'
+                      }`}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#00a884] animate-bounce" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#00a884] animate-bounce [animation-delay:0.15s]" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#00a884] animate-bounce [animation-delay:0.3s]" />
+                      <span className="text-[11px] text-[#00a884] font-bold ml-1">
                         {activeDetail.typingUser
                           ? `${activeDetail.typingUser.userName || (activeDetail.typingUser.role === 'PROVIDER' ? 'Agent' : 'Student')} is typing...`
                           : (typingCustomText || (isStudent ? `${activeDetail.conversation?.provider?.name || 'Agent'} is typing...` : `${activeDetail.conversation?.student?.name || 'Student'} is typing...`))}
@@ -2541,19 +3570,46 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 )}
               </div>
 
+              {/* WhatsApp Jump-to-Bottom Floating Button */}
+              {showScrollToBottom && (
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom('smooth')}
+                  className={`absolute right-4 bottom-28 sm:bottom-32 z-20 w-10 h-10 rounded-full shadow-xl border flex items-center justify-center transition-all hover:scale-105 cursor-pointer ${
+                    isDarkChat
+                      ? 'bg-[#202c33] border-[#374650] text-[#aebac1] hover:text-white'
+                      : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                  }`}
+                  title="Jump to latest messages"
+                  aria-label="Scroll to bottom"
+                >
+                  <ChevronDown className="w-5 h-5" />
+                </button>
+              )}
+
               {/* QUICK INQUIRY SMART CHIPS */}
               {isStudent && (
-                <div className="px-3 py-2 bg-slate-900/90 border-t border-slate-800/80 overflow-x-auto flex items-center gap-1.5 shrink-0 scrollbar-none">
-                  <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider shrink-0 flex items-center gap-0.5">
-                    <Sparkles className="w-3 h-3 text-emerald-400 inline" />
-                    Quick Ask:
+                <div
+                  className={`px-3 py-1.5 border-t overflow-x-auto flex items-center gap-1.5 shrink-0 scrollbar-none ${
+                    isDarkChat
+                      ? 'bg-[#182229] border-[#2a3942]'
+                      : 'bg-[#f0f2f5]/90 border-slate-200'
+                  }`}
+                >
+                  <span className={`text-[10px] font-black uppercase tracking-wider shrink-0 flex items-center gap-0.5 ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                    <Sparkles className="w-3 h-3 text-[#00a884] inline" />
+                    Quick:
                   </span>
                   {quickQuestions.map((q, idx) => (
                     <button
                       key={idx}
                       type="button"
                       onClick={() => handleSendMessage(q.text)}
-                      className="px-3 py-1 bg-slate-800/80 hover:bg-emerald-950/80 text-slate-300 hover:text-emerald-300 border border-slate-700/80 hover:border-emerald-500/50 rounded-xl text-[11px] font-medium whitespace-nowrap transition-colors shrink-0 shadow-sm cursor-pointer flex items-center gap-1"
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap transition-colors shrink-0 cursor-pointer flex items-center gap-1 border ${
+                        isDarkChat
+                          ? 'bg-[#202c33] hover:bg-[#005c4b] text-[#d1d7db] hover:text-white border-[#2a3942]'
+                          : 'bg-white hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 border-slate-200'
+                      }`}
                     >
                       <span>{q.icon}</span>
                       <span>"{q.text}"</span>
@@ -2562,49 +3618,202 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                 </div>
               )}
 
-              {/* ADVANCED MESSAGE COMPOSER (SNAPCHAT / iMESSAGE TOOLBAR) */}
-              <div className="p-3 sm:p-4 bg-slate-900/95 border-t border-slate-800 shadow-xl shrink-0">
-                {/* Voice Note Recording Live Bar (WhatsApp Authentic Style) */}
+              {/* WHATSAPP ATTACHMENT DRAWER (Phone & Desktop Bottom Sheet) */}
+              {showAttachmentSheet && (
+                <div
+                  className={`px-4 py-4 border-t shrink-0 animate-in slide-in-from-bottom-3 duration-150 ${
+                    isDarkChat
+                      ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                      : 'bg-white border-slate-200 text-slate-800'
+                  }`}
+                >
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-3 max-w-xl mx-auto text-center">
+                    <button
+                      type="button"
+                      onClick={() => imageUploadInputRef.current?.click()}
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <span className="w-12 h-12 rounded-full bg-purple-600 group-hover:scale-105 text-white flex items-center justify-center shadow-md transition-transform">
+                        <Upload className="w-5 h-5" />
+                      </span>
+                      <span className="text-[11px] font-bold">Gallery Photo</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAttachmentSheet(false);
+                        setShowPhotoModal(true);
+                      }}
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <span className="w-12 h-12 rounded-full bg-pink-600 group-hover:scale-105 text-white flex items-center justify-center shadow-md transition-transform">
+                        <Camera className="w-5 h-5" />
+                      </span>
+                      <span className="text-[11px] font-bold">Room Snaps</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleSendLocationPin}
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <span className="w-12 h-12 rounded-full bg-emerald-600 group-hover:scale-105 text-white flex items-center justify-center shadow-md transition-transform">
+                        <MapPin className="w-5 h-5" />
+                      </span>
+                      <span className="text-[11px] font-bold">Location</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => docUploadInputRef.current?.click()}
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <span className="w-12 h-12 rounded-full bg-indigo-600 group-hover:scale-105 text-white flex items-center justify-center shadow-md transition-transform">
+                        <FileText className="w-5 h-5" />
+                      </span>
+                      <span className="text-[11px] font-bold">Document</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAttachmentSheet(false);
+                        setShowBookTourModal(true);
+                      }}
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <span className="w-12 h-12 rounded-full bg-sky-600 group-hover:scale-105 text-white flex items-center justify-center shadow-md transition-transform">
+                        <Calendar className="w-5 h-5" />
+                      </span>
+                      <span className="text-[11px] font-bold">Book Tour</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAttachmentSheet(false);
+                        handleSendGatePasscode();
+                      }}
+                      className="flex flex-col items-center gap-1.5 group cursor-pointer"
+                    >
+                      <span className="w-12 h-12 rounded-full bg-amber-500 group-hover:scale-105 text-white flex items-center justify-center shadow-md transition-transform">
+                        <Key className="w-5 h-5" />
+                      </span>
+                      <span className="text-[11px] font-bold">Passcode</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* WHATSAPP CATEGORIZED EMOJI PICKER (Mobile & Desktop!) */}
+              {showEmojiPicker && (
+                <div
+                  className={`px-3 py-2.5 border-t shrink-0 space-y-2 animate-in slide-in-from-bottom-2 ${
+                    isDarkChat
+                      ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                      : 'bg-white border-slate-200 text-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      {WHATSAPP_EMOJI_GROUPS.map((grp, idx) => (
+                        <button
+                          key={grp.label}
+                          type="button"
+                          onClick={() => setActiveEmojiGroupIdx(idx)}
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-black cursor-pointer transition-colors ${
+                            activeEmojiGroupIdx === idx
+                              ? 'bg-[#00a884] text-white'
+                              : isDarkChat
+                                ? 'bg-[#2a3942] text-[#8696a0]'
+                                : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {grp.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowEmojiPicker(false)}
+                      className="p-1 text-slate-400 hover:text-emerald-500 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-6 sm:grid-cols-12 gap-1">
+                    {WHATSAPP_EMOJI_GROUPS[activeEmojiGroupIdx].emojis.map(em => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => {
+                          setMessageInput(prev => prev + em);
+                          inputRef.current?.focus();
+                        }}
+                        className={`text-xl py-1.5 rounded-xl hover:scale-115 transition-transform cursor-pointer ${
+                          isDarkChat ? 'hover:bg-[#2a3942]' : 'hover:bg-slate-100'
+                        }`}
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* WHATSAPP MESSAGE COMPOSER BAR (Safe-Area Mobile Friendly + Dynamic Mic/Send) */}
+              <div
+                className={`px-2.5 sm:px-3.5 py-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] border-t shrink-0 ${
+                  isDarkChat
+                    ? 'bg-[#202c33] border-[#2a3942]'
+                    : 'bg-[#f0f2f5] border-slate-200'
+                }`}
+              >
+                {/* Voice Note Recording Live Bar */}
                 {isRecordingVoice ? (
-                  <div className="flex items-center justify-between p-2.5 bg-slate-800/95 border border-slate-700/80 rounded-2xl shadow-xl animate-in fade-in">
-                    {/* Discard / Trash Can on the left */}
+                  <div
+                    className={`flex items-center justify-between px-3 py-2 rounded-full border shadow-md animate-in fade-in ${
+                      isDarkChat
+                        ? 'bg-[#2a3942] border-[#374650] text-white'
+                        : 'bg-white border-slate-200 text-slate-900'
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={handleCancelVoiceRecording}
-                      className="p-2 text-rose-400 hover:text-rose-300 hover:bg-rose-950/40 rounded-full transition-colors cursor-pointer shrink-0"
+                      className="p-2 text-rose-500 hover:bg-rose-500/15 rounded-full transition-colors cursor-pointer shrink-0"
                       title="Discard Voice Note"
                     >
                       <Trash2 className="w-5 h-5" />
                     </button>
 
-                    {/* Center: Live Pulsing Mic, Timer and Soundwave */}
                     <div className="flex items-center gap-2.5 flex-1 px-3 min-w-0">
                       <div className="relative flex items-center justify-center shrink-0">
                         <span className="w-3 h-3 rounded-full bg-rose-500 animate-ping absolute" />
                         <span className="w-2.5 h-2.5 rounded-full bg-rose-600 relative" />
                       </div>
 
-                      <span className="text-xs sm:text-sm font-black text-white font-mono tracking-wider shrink-0">
+                      <span className="text-xs sm:text-sm font-black font-mono tracking-wider shrink-0">
                         0:{String(recordingSeconds).padStart(2, '0')}
                       </span>
 
-                      {/* WhatsApp soundwave bars */}
                       <div className="flex items-center gap-1 h-4 flex-1 max-w-[160px] overflow-hidden">
                         {[40, 80, 55, 90, 65, 100, 75, 95, 50, 85, 60, 90, 70, 85, 45, 95].map((h, i) => (
-                          <span 
-                            key={i} 
-                            style={{ height: `${Math.max(25, (h + (i % 3) * 20) % 100)}%` }} 
-                            className="w-[2px] rounded-full bg-emerald-400 animate-pulse shrink-0" 
+                          <span
+                            key={i}
+                            style={{ height: `${Math.max(25, (h + (i % 3) * 20) % 100)}%` }}
+                            className="w-[2px] rounded-full bg-[#00a884] animate-pulse shrink-0"
                           />
                         ))}
                       </div>
                     </div>
 
-                    {/* WhatsApp Green Circular Send Button */}
                     <button
                       type="button"
                       onClick={handleStopAndSendVoiceRecording}
-                      className="w-10 h-10 bg-emerald-500 hover:bg-emerald-400 text-white rounded-full flex items-center justify-center shadow-lg shadow-emerald-500/30 transition-transform active:scale-95 cursor-pointer shrink-0"
+                      className="w-10 h-10 bg-[#00a884] hover:bg-emerald-500 text-white rounded-full flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer shrink-0"
                       title="Send Voice Note"
                     >
                       <Send className="w-4 h-4 ml-0.5" />
@@ -2614,19 +3823,23 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                   <div>
                     {/* Active Quoted Message Banner */}
                     {replyingToMessage && (
-                      <div className="flex items-center justify-between px-3.5 py-2 bg-slate-800/95 border-l-4 border-emerald-500 rounded-2xl mb-2.5 text-xs shadow-md animate-in slide-in-from-bottom-2">
+                      <div
+                        className={`flex items-center justify-between px-3 py-2 border-l-4 border-[#00a884] rounded-2xl mb-2 text-xs shadow-sm animate-in slide-in-from-bottom-2 ${
+                          isDarkChat ? 'bg-[#111b21] text-[#e9edef]' : 'bg-white text-slate-800'
+                        }`}
+                      >
                         <div className="min-w-0 pr-2">
-                          <span className="font-black text-[10px] text-emerald-400 uppercase tracking-wider block">
+                          <span className="font-black text-[10px] text-[#00a884] block">
                             ↩ Replying to {replyingToMessage.senderRole === 'PROVIDER' ? 'Agent' : 'Student'}
                           </span>
-                          <p className="text-slate-300 text-xs truncate max-w-lg mt-0.5 italic font-normal">
-                            "{replyingToMessage.content}"
+                          <p className={`text-xs truncate max-w-lg mt-0.5 ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                            {replyingToMessage.content}
                           </p>
                         </div>
                         <button
                           type="button"
                           onClick={() => setReplyingToMessage(null)}
-                          className="p-1.5 text-slate-400 hover:text-white rounded-xl hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
+                          className="p-1.5 text-slate-400 hover:text-rose-500 rounded-full cursor-pointer shrink-0"
                           title="Cancel reply"
                         >
                           <X className="w-4 h-4" />
@@ -2640,93 +3853,114 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                         stopTypingNow();
                         handleSendMessage();
                       }}
-                      className="flex items-center gap-1.5 sm:gap-2 relative"
+                      className="flex items-center gap-1.5 sm:gap-2"
                     >
-                    {/* Media Snap Buttons */}
-                    <button
-                      type="button"
-                      onClick={() => setShowPhotoModal(true)}
-                      className="p-2.5 min-w-[40px] min-h-[40px] flex items-center justify-center bg-slate-800 hover:bg-slate-700 active:bg-slate-750 text-emerald-400 rounded-2xl border border-slate-700 transition-colors cursor-pointer shrink-0"
-                      title="Send Room Inspection Photo Snap"
-                      aria-label="Send Photo Snap"
-                    >
-                      <Camera className="w-4 h-4" />
-                    </button>
+                      {/* WhatsApp Unified Pill Input Container */}
+                      <div
+                        className={`flex-1 min-w-0 flex items-center gap-1 rounded-full px-1.5 sm:px-2 py-1 border shadow-2xs ${
+                          isDarkChat
+                            ? 'bg-[#2a3942] border-[#374650]'
+                            : 'bg-white border-slate-200/90'
+                        }`}
+                      >
+                        {/* Emoji Button (Available on Phone & Desktop!) */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowEmojiPicker(!showEmojiPicker);
+                            setShowAttachmentSheet(false);
+                          }}
+                          className={`p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
+                            showEmojiPicker
+                              ? 'text-[#00a884] bg-[#00a884]/15'
+                              : isDarkChat
+                                ? 'text-[#8696a0] hover:text-white'
+                                : 'text-slate-500 hover:text-slate-800'
+                          }`}
+                          title="Emojis"
+                          aria-label="Open emojis"
+                        >
+                          <Smile className="w-5 h-5" />
+                        </button>
 
-                    {/* Voice Memo Button */}
-                    <button
-                      type="button"
-                      onClick={handleStartVoiceRecording}
-                      className="p-2.5 min-w-[40px] min-h-[40px] flex items-center justify-center bg-slate-800 hover:bg-slate-700 active:bg-slate-750 text-purple-400 rounded-2xl border border-slate-700 transition-colors cursor-pointer shrink-0"
-                      title="Record Voice Note"
-                      aria-label="Record Voice Note"
-                    >
-                      <Mic className="w-4 h-4" />
-                    </button>
+                        {/* Main Message Input */}
+                        <input
+                          ref={inputRef}
+                          type="text"
+                          value={messageInput}
+                          onChange={(e) => handleInputChange(e.target.value)}
+                          onBlur={() => stopTypingNow()}
+                          placeholder={
+                            isStudent
+                              ? `Message ${activeDetail.conversation?.provider?.name || 'Agent'}...`
+                              : `Message ${activeDetail.conversation?.student?.name || 'Student'}...`
+                          }
+                          className={`flex-1 min-w-0 py-2 px-1 bg-transparent text-[16px] sm:text-sm font-normal focus:outline-none ${
+                            isDarkChat
+                              ? 'text-[#e9edef] placeholder:text-[#8696a0]'
+                              : 'text-[#111b21] placeholder:text-slate-400'
+                          }`}
+                        />
 
-                    {/* Emoji Picker Button (Tablet & Desktop) */}
-                    <button
-                      type="button"
-                      onClick={() => setShowEmojiPicker(!showEmojiPicker)}
-                      className="hidden sm:flex p-2.5 bg-slate-800 hover:bg-slate-700 text-amber-400 rounded-2xl border border-slate-700 transition-colors cursor-pointer shrink-0"
-                      title="Emoji Reaction"
-                    >
-                      <Smile className="w-4 h-4" />
-                    </button>
+                        {/* Attachment Paperclip Button */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowAttachmentSheet(!showAttachmentSheet);
+                            setShowEmojiPicker(false);
+                          }}
+                          className={`p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
+                            showAttachmentSheet
+                              ? 'text-[#00a884] bg-[#00a884]/15'
+                              : isDarkChat
+                                ? 'text-[#8696a0] hover:text-white'
+                                : 'text-slate-500 hover:text-slate-800'
+                          }`}
+                          title="Attach photo, location, document, or tour"
+                          aria-label="Attach files"
+                        >
+                          <Paperclip className="w-5 h-5" />
+                        </button>
 
-                    {/* Ask AI Assistant Bot Button (Tablet & Desktop) */}
-                    <button
-                      type="button"
-                      onClick={() => window.dispatchEvent(new CustomEvent('hostel_ease_open_ai'))}
-                      className="hidden sm:flex p-2.5 bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-500 hover:to-teal-600 text-white rounded-2xl shadow-md transition-colors cursor-pointer shrink-0 border border-emerald-400/30"
-                      title={isStudent ? "Ask Student Accommodation AI Bot" : "Ask Agent AI Bot"}
-                    >
-                      <Sparkles className="w-4 h-4 text-amber-300 animate-pulse" />
-                    </button>
-
-                    {/* Quick Emojis Flyout */}
-                    {showEmojiPicker && (
-                      <div className="absolute bottom-16 left-0 z-20 bg-slate-850 border border-slate-700 rounded-2xl p-2.5 shadow-2xl flex items-center gap-2 backdrop-blur-md animate-in zoom-in-95">
-                        {['👍', '🔥', '❤️', '🏡', '⚡', '💧', '🤝', '🔑', '🙏', '😊'].map(em => (
+                        {/* Quick Camera / Photo Button */}
+                        {!messageInput.trim() && (
                           <button
-                            key={em}
                             type="button"
-                            onClick={() => {
-                              setMessageInput(prev => prev + em);
-                              setShowEmojiPicker(false);
-                            }}
-                            className="text-lg hover:scale-125 transition-transform p-1 cursor-pointer"
+                            onClick={() => imageUploadInputRef.current?.click()}
+                            className={`p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
+                              isDarkChat
+                                ? 'text-[#8696a0] hover:text-white'
+                                : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                            title="Send photo from device"
+                            aria-label="Send photo"
                           >
-                            {em}
+                            <Camera className="w-5 h-5" />
                           </button>
-                        ))}
+                        )}
                       </div>
-                    )}
 
-                    {/* Main Text Input */}
-                    <input
-                      ref={inputRef}
-                      type="text"
-                      value={messageInput}
-                      onChange={(e) => handleInputChange(e.target.value)}
-                      onBlur={() => stopTypingNow()}
-                      placeholder={
-                        isStudent
-                          ? `Message ${activeDetail.conversation?.provider?.name || 'Agent'}...`
-                          : `Reply to ${activeDetail.conversation?.student?.name || 'Student'}...`
-                      }
-                      className="flex-1 min-w-0 px-3.5 sm:px-4 py-3 bg-slate-800 text-white placeholder:text-slate-500 rounded-2xl border border-slate-700 text-[16px] sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-transparent transition-all shadow-inner"
-                    />
-
-                    {/* Send Button */}
-                    <button
-                      type="submit"
-                      disabled={sending || !messageInput.trim()}
-                      className="p-3 min-w-[44px] min-h-[44px] bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 disabled:opacity-40 text-slate-950 font-black rounded-2xl shadow-lg transition-all flex items-center justify-center cursor-pointer shrink-0"
-                      aria-label="Send message"
-                    >
-                      <Send className="w-4 h-4" />
-                    </button>
+                      {/* WhatsApp Dynamic Circular Action Button: Send when typing, Mic when empty! */}
+                      {messageInput.trim() ? (
+                        <button
+                          type="submit"
+                          disabled={sending}
+                          className="w-11 h-11 min-w-[44px] min-h-[44px] bg-[#00a884] hover:bg-emerald-500 active:scale-95 disabled:opacity-50 text-white rounded-full shadow-md transition-all flex items-center justify-center cursor-pointer shrink-0"
+                          aria-label="Send message"
+                        >
+                          <Send className="w-5 h-5 ml-0.5" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleStartVoiceRecording}
+                          className="w-11 h-11 min-w-[44px] min-h-[44px] bg-[#00a884] hover:bg-emerald-500 active:scale-95 text-white rounded-full shadow-md transition-all flex items-center justify-center cursor-pointer shrink-0"
+                          title="Record Voice Note"
+                          aria-label="Record Voice Note"
+                        >
+                          <Mic className="w-5 h-5" />
+                        </button>
+                      )}
                     </form>
                   </div>
                 )}
@@ -3211,6 +4445,256 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
         presenceText={fullScreenImage?.presenceText}
         onClose={() => setFullScreenImage(null)}
       />
+
+      {/* WhatsApp-Style Voice & HD Video Calling Modal (+ Minimized PiP Banner) */}
+      <ChatCallModal
+        callSession={activeCall}
+        chatTheme={chatTheme}
+        onEndCall={handleCallEnded}
+        onShowToast={onShowToast}
+      />
+
+      {/* WhatsApp-Style Contact & Hostel Info Drawer */}
+      {activeDetail && (
+        <ChatInfoDrawer
+          isOpen={showInfoDrawer}
+          onClose={() => setShowInfoDrawer(false)}
+          detail={activeDetail}
+          isStudent={isStudent}
+          otherName={
+            isStudent
+              ? (activeDetail.conversation.provider?.name || 'Verified Agent')
+              : (activeDetail.conversation.student?.name || 'Student')
+          }
+          otherAvatar={getMediaUrl(
+            isStudent
+              ? (activeDetail.conversation.provider?.avatarUrl || activeDetail.conversation.property?.coverImage)
+              : activeDetail.conversation.student?.avatarUrl
+          )}
+          otherPhone={
+            isStudent
+              ? (activeDetail.conversation.provider as any)?.phone
+              : (activeDetail.conversation.student as any)?.phone
+          }
+          isOnline={Boolean(
+            isStudent
+              ? activeDetail.conversation.provider?.isOnline
+              : activeDetail.conversation.student?.isOnline
+          )}
+          presenceText={formatPresence(
+            isStudent
+              ? activeDetail.conversation.provider?.isOnline
+              : activeDetail.conversation.student?.isOnline,
+            isStudent
+              ? activeDetail.conversation.provider?.lastSeenAt
+              : activeDetail.conversation.student?.lastSeenAt
+          )}
+          chatTheme={chatTheme}
+          onToggleChatTheme={handleToggleChatTheme}
+          wallpaper={chatWallpaper}
+          onChangeWallpaper={handleChangeWallpaper}
+          isPinned={Boolean(activeConversationId && pinnedConvIds.includes(activeConversationId))}
+          onTogglePin={() => activeConversationId && handleTogglePinConversation(activeConversationId)}
+          isMuted={Boolean(activeConversationId && mutedConvIds.includes(activeConversationId))}
+          onToggleMute={() => activeConversationId && handleToggleMuteConversation(activeConversationId)}
+          starredMessageIds={activeStarredIds}
+          onToggleStarMessage={handleToggleStarMessage}
+          onStartVoiceCall={() => handleStartCall('VOICE')}
+          onStartVideoCall={() => handleStartCall('VIDEO')}
+          onOpenSearch={() => setShowInChatSearch(true)}
+          onOpenBookTour={() => setShowBookTourModal(true)}
+          onOpenInspectionAudit={() => setShowInspectionDetailsModal(true)}
+          onPreviewImage={(url, caption) => setPreviewImage({ url, caption })}
+          onViewOnMap={onViewOnMap}
+          onSelectProperty={onSelectProperty}
+          onClearChat={() =>
+            setConfirmDeleteModal({
+              type: 'CLEAR_CHAT',
+              conversationId: activeConversationId || undefined
+            })
+          }
+          onDeleteConversation={() =>
+            setConfirmDeleteModal({
+              type: 'DELETE_CONVERSATION',
+              conversationId: activeConversationId || undefined,
+              targetName: isStudent
+                ? (activeDetail.conversation?.provider?.name || 'Agent')
+                : (activeDetail.conversation?.student?.name || 'Student')
+            })
+          }
+          onReportUser={() => setReportModalOpen(true)}
+        />
+      )}
+
+      {/* WhatsApp-Style New Chat Selector Modal (Pick a Verified Hostel to Message Agent) */}
+      {showNewChatSelector && (
+        <div
+          onClick={() => setShowNewChatSelector(false)}
+          className="fixed inset-0 z-[65] bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-lg rounded-3xl border shadow-2xl overflow-hidden flex flex-col max-h-[82vh] animate-in zoom-in-95 ${
+              isDarkChat
+                ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+                : 'bg-white border-slate-200 text-[#111b21]'
+            }`}
+          >
+            <div
+              className={`px-5 py-4 border-b flex items-center justify-between ${
+                isDarkChat ? 'bg-[#202c33] border-[#2a3942]' : 'bg-[#f0f2f5] border-slate-200'
+              }`}
+            >
+              <div>
+                <h3 className="text-sm font-black">New Direct Chat</h3>
+                <p className={`text-[11px] ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                  Select any verified hostel to chat or call its agent directly
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewChatSelector(false)}
+                className="p-2 rounded-full hover:bg-black/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 border-b border-inherit">
+              <div
+                className={`flex items-center gap-2 px-3.5 py-2 rounded-full border ${
+                  isDarkChat
+                    ? 'bg-[#202c33] border-[#2a3942] text-white'
+                    : 'bg-slate-100 border-slate-200 text-slate-900'
+                }`}
+              >
+                <Search className="w-4 h-4 text-[#00a884]" />
+                <input
+                  type="text"
+                  value={newChatSearch}
+                  onChange={(e) => setNewChatSearch(e.target.value)}
+                  placeholder="Search hostel name or LAUTECH area..."
+                  className="flex-1 bg-transparent text-xs focus:outline-none"
+                  autoFocus
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-inherit">
+              {(availableHostels.length > 0 ? availableHostels : DEFAULT_PROPERTIES)
+                .filter((p) => {
+                  const q = newChatSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    (p.title || '').toLowerCase().includes(q) ||
+                    (p.area?.name || (p as any).areaName || '').toLowerCase().includes(q) ||
+                    (p.provider?.name || '').toLowerCase().includes(q)
+                  );
+                })
+                .slice(0, 30)
+                .map((prop) => (
+                  <button
+                    key={prop.id}
+                    type="button"
+                    onClick={() => {
+                      setShowNewChatSelector(false);
+                      setNewChatSearch('');
+                      openPropertyConversation(prop.id, undefined, prop);
+                    }}
+                    className={`w-full px-4 py-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                      isDarkChat ? 'hover:bg-[#202c33]' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <img
+                      src={getMediaUrl(prop.coverImage) || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?w=400'}
+                      alt={prop.title}
+                      className="w-11 h-11 rounded-2xl object-cover shrink-0"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <p className="text-xs font-black truncate">{prop.title}</p>
+                      <p className={`text-[11px] truncate ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+                        📍 {prop.area?.name || (prop as any).areaName || 'Under G'} •{' '}
+                        <span className="text-[#00a884] font-bold">
+                          {formatNaira(prop.priceSummary?.rentAmount || 0)}/yr
+                        </span>
+                      </p>
+                    </div>
+                    <span className="px-3 py-1 rounded-full bg-[#00a884] text-white text-[10px] font-black shrink-0">
+                      Chat
+                    </span>
+                  </button>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* WhatsApp-Style Forward Message Modal */}
+      {forwardingMessage && (
+        <div
+          onClick={() => setForwardingMessage(null)}
+          className="fixed inset-0 z-[65] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-md rounded-3xl border shadow-2xl overflow-hidden flex flex-col max-h-[75vh] animate-in zoom-in-95 ${
+              isDarkChat
+                ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+                : 'bg-white border-slate-200 text-[#111b21]'
+            }`}
+          >
+            <div
+              className={`px-5 py-4 border-b flex items-center justify-between ${
+                isDarkChat ? 'bg-[#202c33] border-[#2a3942]' : 'bg-[#f0f2f5] border-slate-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Forward className="w-4 h-4 text-[#00a884]" />
+                <h3 className="text-sm font-black">Forward Message To</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setForwardingMessage(null)}
+                className="p-1.5 rounded-full hover:bg-black/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className={`px-4 py-2.5 text-xs border-b ${isDarkChat ? 'bg-[#182229] border-[#2a3942] text-[#8696a0]' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+              <p className="truncate italic">"{forwardingMessage.content}"</p>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-inherit">
+              {conversations.length === 0 ? (
+                <p className="p-6 text-center text-xs opacity-70">No other conversations available.</p>
+              ) : (
+                conversations.map((conv) => {
+                  const name = isStudent ? conv.providerName : conv.studentName;
+                  return (
+                    <button
+                      key={conv.id}
+                      type="button"
+                      onClick={() => handleForwardMessageToConversation(conv.id)}
+                      className={`w-full px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                        isDarkChat ? 'hover:bg-[#202c33]' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-black truncate">{name}</p>
+                        <p className="text-[10px] text-[#00a884] truncate">🏢 {conv.propertyTitle}</p>
+                      </div>
+                      <span className="px-3 py-1 rounded-full bg-[#00a884] text-white text-[10px] font-black shrink-0">
+                        Send
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -375,7 +375,7 @@ export interface MessageItem {
   conversationId: string;
   senderId: string;
   senderRole: 'STUDENT' | 'PROVIDER' | 'SYSTEM';
-  messageType: 'TEXT' | 'IMAGE' | 'AUDIO' | 'SNAP_PASSCODE' | 'SYSTEM_EVENT' | 'QUICK_QUESTION' | 'INSPECTION_SHORTCUT';
+  messageType: 'TEXT' | 'IMAGE' | 'AUDIO' | 'SNAP_PASSCODE' | 'SYSTEM_EVENT' | 'QUICK_QUESTION' | 'INSPECTION_SHORTCUT' | 'CALL_EVENT' | 'LOCATION' | 'DOCUMENT';
   content: string;
   metadata?: {
     imageUrl?: string;
@@ -385,6 +385,18 @@ export interface MessageItem {
     reactions?: Record<string, string[]>;
     passcode?: string;
     passcodeExpiry?: string;
+    callType?: 'VOICE' | 'VIDEO';
+    callStatus?: 'COMPLETED' | 'MISSED' | 'CANCELLED';
+    callDurationSeconds?: number;
+    locationLabel?: string;
+    locationAddress?: string;
+    locationLat?: number;
+    locationLng?: number;
+    documentName?: string;
+    documentSize?: string;
+    documentMime?: string;
+    documentUrl?: string;
+    forwarded?: boolean;
     [key: string]: any;
   };
   isRead: boolean;

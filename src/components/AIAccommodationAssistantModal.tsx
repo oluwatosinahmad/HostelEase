@@ -34,7 +34,9 @@ import {
   Volume2,
   Play,
   Pause,
-  Reply
+  Reply,
+  Sun,
+  Moon
 } from 'lucide-react';
 import { AIMessage, AIStructuredData, AIConversation, Property } from '../types/hostelEase';
 import { api } from '../services/api';
@@ -92,6 +94,32 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
 
   // Revolutionary: Nigerian Pidgin & Voice Note Inquiries
   const [languageMode, setLanguageMode] = useState<'EN' | 'PIDGIN'>('EN');
+  const [botTheme, setBotTheme] = useState<'dark' | 'light'>(() => {
+    const saved = safeStorage.getItem('hostel_ease_chat_theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+    if (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) {
+      return 'dark';
+    }
+    return 'light';
+  });
+  const isDarkBot = botTheme === 'dark';
+
+  useEffect(() => {
+    const onThemeSync = (e: any) => {
+      const next = e?.detail?.theme;
+      if (next === 'dark' || next === 'light') setBotTheme(next);
+    };
+    window.addEventListener('hostel_ease_chat_theme_changed', onThemeSync);
+    return () => window.removeEventListener('hostel_ease_chat_theme_changed', onThemeSync);
+  }, []);
+
+  const handleToggleBotTheme = () => {
+    const next = botTheme === 'dark' ? 'light' : 'dark';
+    setBotTheme(next);
+    safeStorage.setItem('hostel_ease_chat_theme', next);
+    window.dispatchEvent(new CustomEvent('hostel_ease_chat_theme_changed', { detail: { theme: next } }));
+  };
+
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
@@ -658,6 +686,17 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
               </button>
             </div>
 
+            {/* Chat Dark / Light Mode Toggle */}
+            <button
+              type="button"
+              onClick={handleToggleBotTheme}
+              title={isDarkBot ? 'Switch AI Chat to Light Mode' : 'Switch AI Chat to Dark Mode'}
+              aria-label="Toggle AI Chat Dark or Light Mode"
+              className="p-2 text-amber-300 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
+            >
+              {isDarkBot ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4 text-slate-300" />}
+            </button>
+
             {/* New Chat Button */}
             <button
               onClick={handleStartNewChat}
@@ -713,7 +752,11 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
         </div>
 
         {/* 2. CHAT STREAM AREA */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 bg-slate-50">
+        <div
+          className={`flex-1 overflow-y-auto p-3.5 sm:p-6 space-y-5 transition-colors duration-200 ${
+            isDarkBot ? 'bg-[#0b141a] text-[#e9edef]' : 'bg-[#efeae2] text-[#111b21]'
+          }`}
+        >
           {messages.map((msg) => (
             <div 
               key={msg.id}
@@ -794,12 +837,18 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
 
                 {/* Message Bubble Content */}
                 <div 
-                  className={`max-w-[90%] rounded-2xl p-4 sm:p-5 text-xs sm:text-sm leading-relaxed shadow-sm ${
+                  className={`max-w-[90%] rounded-2xl p-3.5 sm:p-4 text-xs sm:text-sm leading-relaxed shadow-sm ${
                     msg.sender === 'USER'
-                      ? 'bg-emerald-600 text-white rounded-br-none font-medium'
+                      ? isDarkBot
+                        ? 'bg-[#005c4b] text-[#e9edef] rounded-br-none font-medium'
+                        : 'bg-[#d9fdd3] text-[#111b21] border border-emerald-200/70 rounded-br-none font-medium'
                       : msg.sender === 'SYSTEM'
-                      ? 'bg-emerald-50 text-emerald-950 border border-emerald-200'
-                      : 'bg-white text-slate-800 border border-slate-200 rounded-bl-none'
+                      ? isDarkBot
+                        ? 'bg-[#182229] text-emerald-300 border border-[#2a3942]'
+                        : 'bg-emerald-50 text-emerald-950 border border-emerald-200'
+                      : isDarkBot
+                        ? 'bg-[#202c33] text-[#e9edef] border border-[#2a3942] rounded-bl-none'
+                        : 'bg-white text-slate-800 border border-slate-200 rounded-bl-none'
                   }`}
                 >
                   {/* Quoted Message Preview Pill (if this message is a reply) */}
@@ -1189,11 +1238,15 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
         </div>
 
         {/* 3. SUGGESTED CHIPS & INPUT SECTION */}
-        <div className="p-3 sm:p-4 pb-[max(env(safe-area-inset-bottom),0.75rem)] border-t border-slate-200 bg-white space-y-2.5 shrink-0">
+        <div
+          className={`p-3 sm:p-4 pb-[max(env(safe-area-inset-bottom),0.75rem)] border-t space-y-2.5 shrink-0 transition-colors ${
+            isDarkBot ? 'border-[#2a3942] bg-[#202c33]' : 'border-slate-200 bg-[#f0f2f5]'
+          }`}
+        >
           {/* Quick Suggestions Chips (English or Pidgin) */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
-            <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider shrink-0 flex items-center gap-1">
-              <Sparkles className="w-3 h-3 text-emerald-600" />
+            <span className={`text-[10px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1 ${isDarkBot ? 'text-[#8696a0]' : 'text-slate-500'}`}>
+              <Sparkles className="w-3 h-3 text-[#00a884]" />
               Quick:
             </span>
             {(languageMode === 'PIDGIN' ? PIDGIN_QUICK_SUGGESTIONS : DEFAULT_QUICK_SUGGESTIONS).map((sugg, idx) => (
@@ -1201,10 +1254,14 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
                 key={idx}
                 type="button"
                 onClick={() => handleSendMessage(sugg)}
-                className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition whitespace-nowrap shrink-0 cursor-pointer shadow-2xs ${
+                className={`px-3 py-1.5 rounded-full text-[11px] font-bold transition whitespace-nowrap shrink-0 cursor-pointer shadow-2xs border ${
                   languageMode === 'PIDGIN'
-                    ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200'
-                    : 'bg-slate-100 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-200 border border-slate-200 text-slate-700'
+                    ? isDarkBot
+                      ? 'bg-amber-950/40 hover:bg-amber-900/60 text-amber-200 border-amber-600/40'
+                      : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200'
+                    : isDarkBot
+                      ? 'bg-[#2a3942] hover:bg-[#005c4b] text-[#e9edef] border-[#374650]'
+                      : 'bg-white hover:bg-emerald-50 hover:text-emerald-800 border-slate-200 text-slate-700'
                 }`}
               >
                 {sugg}
@@ -1301,19 +1358,25 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
                     ? "Ask in Pidgin: e.g., 'Lodge wey get steady light for Under G dey?'"
                     : "Ask about LAUTECH hostels, budget, fees, inspections, or safety..."
                 }
-                className="w-full pl-4 pr-10 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-[16px] sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white transition"
+                className={`w-full pl-4 pr-10 py-3 border rounded-full text-[16px] sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#00a884] transition ${
+                  isDarkBot
+                    ? 'bg-[#2a3942] border-[#374650] text-[#e9edef] placeholder:text-[#8696a0]'
+                    : 'bg-white border-slate-200 text-slate-900 placeholder:text-slate-400'
+                }`}
               />
-              <Sparkles className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-emerald-500 pointer-events-none" />
+              <Sparkles className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#00a884] pointer-events-none" />
             </div>
 
             {/* Revolutionary Voice Note Inquiry Button */}
             <button
               type="button"
               onClick={handleToggleVoiceNote}
-              className={`p-3.5 min-w-[44px] min-h-[44px] rounded-2xl shadow-md transition flex items-center justify-center shrink-0 cursor-pointer ${
+              className={`p-3 min-w-[44px] min-h-[44px] rounded-full shadow-md transition flex items-center justify-center shrink-0 cursor-pointer ${
                 isRecordingVoice
                   ? 'bg-rose-600 text-white ring-4 ring-rose-300 animate-pulse'
-                  : 'bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-700 border border-slate-200'
+                  : isDarkBot
+                    ? 'bg-[#2a3942] hover:bg-[#374650] text-[#aebac1] border border-[#374650]'
+                    : 'bg-white hover:bg-emerald-50 text-slate-600 hover:text-emerald-700 border border-slate-200'
               }`}
               title={isRecordingVoice ? 'Tap to finish voice note & send' : 'Record voice note accommodation inquiry'}
               aria-label="Voice Note Inquiry"
@@ -1329,7 +1392,7 @@ export const AIAccommodationAssistantModal: React.FC<AIAccommodationAssistantMod
             <button
               type="submit"
               disabled={!inputQuery.trim()}
-              className="p-3.5 min-w-[44px] min-h-[44px] bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:hover:bg-emerald-600 text-white rounded-2xl shadow-md transition flex items-center justify-center shrink-0 cursor-pointer"
+              className="p-3 min-w-[44px] min-h-[44px] bg-[#00a884] hover:bg-emerald-500 disabled:opacity-40 text-white rounded-full shadow-md transition flex items-center justify-center shrink-0 cursor-pointer"
               aria-label="Send message"
             >
               <Send className="w-4 h-4" />

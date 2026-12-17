@@ -286,3 +286,104 @@ export function markNotificationAsAlreadyHeard(notificationId: string): void {
   }
 }
 export const markMessageAsAlreadyHeard = markNotificationAsAlreadyHeard;
+
+// ============================================================================
+// WhatsApp-Style Voice & Video Call Audio Tones (Pure Web Audio API)
+// ============================================================================
+let ringtoneTimer: ReturnType<typeof setInterval> | null = null;
+
+function playSingleRingPulse(): void {
+  if (!isSoundEnabled()) return;
+  try {
+    const ctx = initAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    const baseVol = Math.min(0.22, getSoundVolume() * 0.3);
+    const now = ctx.currentTime;
+
+    // Gentle dual-frequency carrier ringback (440 Hz + 480 Hz)
+    [440, 480].forEach((freq) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(0, now);
+      gain.gain.linearRampToValueAtTime(baseVol, now + 0.04);
+      gain.gain.setValueAtTime(baseVol, now + 0.75);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.95);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 1.0);
+    });
+  } catch {
+    // Ignore audio context errors on restricted devices
+  }
+}
+
+export function startCallRingtone(): void {
+  stopCallRingtone();
+  playSingleRingPulse();
+  ringtoneTimer = setInterval(() => {
+    playSingleRingPulse();
+  }, 2400);
+}
+
+export function stopCallRingtone(): void {
+  if (ringtoneTimer) {
+    clearInterval(ringtoneTimer);
+    ringtoneTimer = null;
+  }
+}
+
+export function playCallConnectedTone(): void {
+  stopCallRingtone();
+  if (!isSoundEnabled()) return;
+  try {
+    const ctx = initAudioContext();
+    if (!ctx) return;
+    const vol = Math.min(0.25, getSoundVolume() * 0.35);
+    const now = ctx.currentTime;
+    const notes = [523.25, 659.25, 783.99];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.08);
+      gain.gain.setValueAtTime(0, now + idx * 0.08);
+      gain.gain.linearRampToValueAtTime(vol, now + idx * 0.08 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.08 + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.08);
+      osc.stop(now + idx * 0.08 + 0.24);
+    });
+  } catch {}
+}
+
+export function playCallEndedTone(): void {
+  stopCallRingtone();
+  if (!isSoundEnabled()) return;
+  try {
+    const ctx = initAudioContext();
+    if (!ctx) return;
+    const vol = Math.min(0.22, getSoundVolume() * 0.3);
+    const now = ctx.currentTime;
+    const notes = [440, 329.63];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+      gain.gain.setValueAtTime(0, now + idx * 0.14);
+      gain.gain.linearRampToValueAtTime(vol, now + idx * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.2);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.14);
+      osc.stop(now + idx * 0.14 + 0.22);
+    });
+  } catch {}
+}
