@@ -1149,6 +1149,207 @@ router.delete('/conversations/:conversationId', authenticate, (req: Authenticate
   }
 });
 
+// ----------------------------------------------------
+// 11. REAL-TIME WEBRTC VOICE & VIDEO CALL SIGNALING (Student <-> Real Agent)
+// ----------------------------------------------------
+interface LocalCallSession {
+  id: string;
+  conversationId: string;
+  propertyId: string;
+  propertyTitle: string;
+  callerId: string;
+  callerName: string;
+  callerRole: string;
+  callerAvatar: string | null;
+  calleeId: string;
+  calleeName: string;
+  calleeRole: string;
+  calleeAvatar: string | null;
+  calleePhone: string | null;
+  callType: 'VOICE' | 'VIDEO';
+  status: 'RINGING' | 'ACTIVE' | 'DECLINED' | 'ENDED' | 'MISSED';
+  offer: any;
+  answer: any | null;
+  callerIceCandidates: any[];
+  calleeIceCandidates: any[];
+  createdAt: string;
+  answeredAt: string | null;
+  endedAt: string | null;
+  endedBy: string | null;
+}
+
+const localCallSessions = new Map<string, LocalCallSession>();
+
+function pruneStaleLocalCalls() {
+  const now = Date.now();
+  for (const [id, c] of localCallSessions.entries()) {
+    const createdMs = Date.parse(c.createdAt || '');
+    if (!isNaN(createdMs) && now - createdMs > 2 * 60 * 60 * 1000) {
+      localCallSessions.delete(id);
+      continue;
+    }
+    if (c.status === 'RINGING' && !isNaN(createdMs) && now - createdMs > 65_000) {
+      c.status = 'MISSED';
+      c.endedAt = new Date(now).toISOString();
+    }
+  }
+}
+
+router.post('/calls/initiate', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  pruneStaleLocalCalls();
+  updateUserPresence(req.user.id);
+
+  const conversationId = String(req.body?.conversationId || '').trim();
+  const callType: 'VOICE' | 'VIDEO' = req.body?.callType === 'VIDEO' ? 'VIDEO' : 'VOICE';
+  const offer = req.body?.offer || null;
+
+  if (!conversationId || !offer) {
+    return res.status(400).json({ error: 'conversationId and WebRTC offer are required' });
+  }
+
+  const conv = findOrResolveConversation(conversationId, req.user);
+  if (!conv) {
+    return res.status(404).json({ error: 'Conversation not found' });
+  }
+  if (!isAuthorizedParticipant(conv, req.user)) {
+    return res.status(403).json({ error: 'Access denied: You are not a participant of this conversation' });
+  }
+
+  const isCallerProvider = conv.provider_id === req.user.id;
+  const calleeId = isCallerProvider ? conv.student_id : conv.provider_id;
+  if (!calleeId || calleeId === req.user.id) {
+    return res.status(400).json({ error: 'Cannot place a call to yourself' });
+  }
+
+  const callerRow = db.prepare('SELECT id, full_name, role, avatar_url FROM users WHERE id = ?').get(req.user.id) as any;
+  const calleeRow = db.prepare('SELECT id, full_name, role, avatar_url, phone FROM users WHERE id = ?').get(calleeId) as any;
+
+  const nowIso = new Date().toISOString();
+  for (const existing of localCallSessions.values()) {
+    if (existing.conversationId === conversationId && existing.status === 'RINGING') {
+      existing.status = 'ENDED';
+      existing.endedAt = nowIso;
+      existing.endedBy = req.user.id;
+    }
+  }
+
+  const newCall: LocalCallSession = {
+    id: `call-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+    conversationId: conv.id,
+    propertyId: conv.property_id,
+    propertyTitle: conv.property_title || 'Hostel Accommodation',
+    callerId: req.user.id,
+    callerName: callerRow?.full_name || req.user.fullName || 'Hostel Ease User',
+    callerRole: callerRow?.role || req.user.role,
+    callerAvatar: callerRow?.avatar_url || null,
+    calleeId,
+    calleeName: calleeRow?.full_name || (isCallerProvider ? conv.student_name : conv.provider_name) || 'Verified Agent',
+    calleeRole: calleeRow?.role || (isCallerProvider ? 'STUDENT' : 'PROVIDER'),
+    calleeAvatar: calleeRow?.avatar_url || (!isCallerProvider ? conv.property_cover : null) || null,
+    calleePhone: calleeRow?.phone || null,
+    callType,
+    status: 'RINGING',
+    offer,
+    answer: null,
+    callerIceCandidates: [],
+    calleeIceCandidates: [],
+    createdAt: nowIso,
+    answeredAt: null,
+    endedAt: null,
+    endedBy: null
+  };
+
+  localCallSessions.set(newCall.id, newCall);
+  return res.status(201).json({ call: newCall });
+});
+
+router.get('/calls/incoming', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  pruneStaleLocalCalls();
+  updateUserPresence(req.user.id);
+
+  const incoming = Array.from(localCallSessions.values())
+    .filter((c) => c.calleeId === req.user!.id && c.status === 'RINGING')
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0] || null;
+
+  return res.json({ call: incoming });
+});
+
+router.get('/calls/:callId', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  pruneStaleLocalCalls();
+  const call = localCallSessions.get(req.params.callId);
+  if (!call) return res.status(404).json({ error: 'Call session not found' });
+  if (call.callerId !== req.user.id && call.calleeId !== req.user.id) {
+    return res.status(403).json({ error: 'Access denied to this call session' });
+  }
+  return res.json({ call });
+});
+
+router.post('/calls/:callId/answer', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  pruneStaleLocalCalls();
+  const call = localCallSessions.get(req.params.callId);
+  if (!call) return res.status(404).json({ error: 'Call session not found' });
+  if (call.calleeId !== req.user.id) {
+    return res.status(403).json({ error: 'Only the called participant can answer this call' });
+  }
+  if (call.status !== 'RINGING') {
+    return res.status(409).json({ error: `Call is no longer ringing (${call.status})`, call });
+  }
+  if (!req.body?.answer) {
+    return res.status(400).json({ error: 'WebRTC SDP answer is required' });
+  }
+  call.status = 'ACTIVE';
+  call.answer = req.body.answer;
+  call.answeredAt = new Date().toISOString();
+  return res.json({ call });
+});
+
+router.post('/calls/:callId/ice', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  const call = localCallSessions.get(req.params.callId);
+  if (!call) return res.status(404).json({ error: 'Call session not found' });
+  if (call.callerId !== req.user.id && call.calleeId !== req.user.id) {
+    return res.status(403).json({ error: 'Access denied to this call session' });
+  }
+  const candidates = Array.isArray(req.body?.candidates)
+    ? req.body.candidates
+    : req.body?.candidate
+      ? [req.body.candidate]
+      : [];
+  if (candidates.length > 0) {
+    if (call.callerId === req.user.id) {
+      call.callerIceCandidates.push(...candidates.slice(0, 25));
+    } else {
+      call.calleeIceCandidates.push(...candidates.slice(0, 25));
+    }
+  }
+  return res.json({ success: true });
+});
+
+router.post('/calls/:callId/end', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  const call = localCallSessions.get(req.params.callId);
+  if (!call) return res.status(404).json({ error: 'Call session not found' });
+  if (call.callerId !== req.user.id && call.calleeId !== req.user.id) {
+    return res.status(403).json({ error: 'Access denied to this call session' });
+  }
+  const reason = String(req.body?.reason || '').toUpperCase();
+  if (call.status === 'RINGING' || call.status === 'ACTIVE') {
+    call.status =
+      reason === 'DECLINED'
+        ? 'DECLINED'
+        : reason === 'MISSED'
+          ? 'MISSED'
+          : 'ENDED';
+    call.endedAt = new Date().toISOString();
+    call.endedBy = req.user.id;
+  }
+  return res.json({ call });
+});
+
 function sendNotification(
   userId: string,
   title: string,

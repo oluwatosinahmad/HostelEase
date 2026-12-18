@@ -6,8 +6,37 @@ const CONVERSATIONS_KEY = 'conversations-v1';
 const PRESENCE_KEY = 'presence-v1';
 const TYPING_KEY = 'typing-v1';
 const REPORTS_KEY = 'message-reports-v1';
+const CALLS_KEY = 'webrtc-calls-v1';
+const CALL_RING_TTL_MS = 65_000;
+const CALL_MAX_RETENTION_MS = 2 * 60 * 60 * 1000; // 2 hours cleanup
 const DEFAULT_COVER_IMAGE =
   'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=85';
+
+export interface DurableCallSession {
+  id: string;
+  conversationId: string;
+  propertyId: string;
+  propertyTitle: string;
+  callerId: string;
+  callerName: string;
+  callerRole: string;
+  callerAvatar: string | null;
+  calleeId: string;
+  calleeName: string;
+  calleeRole: string;
+  calleeAvatar: string | null;
+  calleePhone: string | null;
+  callType: 'VOICE' | 'VIDEO';
+  status: 'RINGING' | 'ACTIVE' | 'DECLINED' | 'ENDED' | 'MISSED';
+  offer: any;
+  answer: any | null;
+  callerIceCandidates: any[];
+  calleeIceCandidates: any[];
+  createdAt: string;
+  answeredAt: string | null;
+  endedAt: string | null;
+  endedBy: string | null;
+}
 
 export interface DurableConversation {
   id: string;
@@ -260,6 +289,7 @@ function buildConversationDetail(
         id: conv.studentId,
         name: student?.fullName || 'Student',
         avatarUrl: student?.avatarUrl || null,
+        phone: student?.phone || null,
         isOnline: isOnlineFromTimestamp(studentLastSeen),
         lastSeenAt: studentLastSeen
       },
@@ -267,6 +297,7 @@ function buildConversationDetail(
         id: conv.providerId,
         name: provider?.fullName || 'Verified Agent',
         avatarUrl: provider?.avatarUrl || cover,
+        phone: provider?.phone || null,
         isOnline: isOnlineFromTimestamp(providerLastSeen),
         lastSeenAt: providerLastSeen
       },
@@ -309,6 +340,220 @@ export async function handleMessagingRequest(
     delete map[authUser.id];
     await store.setJSON(PRESENCE_KEY, map);
     return jsonResponse({ success: true }, 200);
+  }
+
+  // =========================================================================
+  // REAL-TIME WEBRTC VOICE & VIDEO CALL SIGNALING (Student <-> Real Agent)
+  // =========================================================================
+  if (pathname.startsWith('/api/messages/calls')) {
+    const now = Date.now();
+    const rawCalls = (await store.getJSON<DurableCallSession[]>(CALLS_KEY)) || [];
+    let callsChanged = false;
+    const calls: DurableCallSession[] = [];
+    for (const c of rawCalls) {
+      const createdMs = Date.parse(c.createdAt || '');
+      if (!isNaN(createdMs) && now - createdMs > CALL_MAX_RETENTION_MS) {
+        callsChanged = true;
+        continue;
+      }
+      if (c.status === 'RINGING' && !isNaN(createdMs) && now - createdMs > CALL_RING_TTL_MS) {
+        c.status = 'MISSED';
+        c.endedAt = new Date(now).toISOString();
+        callsChanged = true;
+      }
+      calls.push(c);
+    }
+    if (callsChanged) {
+      await store.setJSON(CALLS_KEY, calls);
+    }
+
+    // 1. POST /api/messages/calls/initiate — Caller initiates a real call to the conversation's other party
+    if (pathname === '/api/messages/calls/initiate' && req.method === 'POST') {
+      await touchPresence(store, authUser.id);
+      let body: any = {};
+      try {
+        body = await req.json();
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON request body' }, 400);
+      }
+
+      const conversationId = String(body.conversationId || '').trim();
+      const callType: 'VOICE' | 'VIDEO' = body.callType === 'VIDEO' ? 'VIDEO' : 'VOICE';
+      const offer = body.offer || null;
+
+      if (!conversationId || !offer) {
+        return jsonResponse({ error: 'conversationId and WebRTC offer are required' }, 400);
+      }
+
+      const [convs, users] = await Promise.all([loadConversations(store), loadUsers(store)]);
+      const conv = convs.find((c) => c.id === conversationId);
+      if (!conv) {
+        return jsonResponse({ error: 'Conversation not found' }, 404);
+      }
+      if (!isUserParticipant(conv, authUser)) {
+        return jsonResponse({ error: 'Access denied: You are not a participant of this conversation' }, 403);
+      }
+
+      // Resolve the REAL target callee strictly from trusted conversation participants!
+      const isCallerProvider = conv.providerId === authUser.id;
+      const calleeId = isCallerProvider ? conv.studentId : conv.providerId;
+      if (!calleeId || calleeId === authUser.id) {
+        return jsonResponse({ error: 'Cannot place a call to yourself' }, 400);
+      }
+
+      const usersById = new Map(users.map((u) => [u.id, u]));
+      const calleeUser = usersById.get(calleeId);
+      const nowIso = new Date().toISOString();
+
+      // Auto-cancel any prior RINGING call from this caller on this conversation
+      for (const existing of calls) {
+        if (existing.conversationId === conversationId && existing.status === 'RINGING') {
+          existing.status = 'ENDED';
+          existing.endedAt = nowIso;
+          existing.endedBy = authUser.id;
+        }
+      }
+
+      const newCall: DurableCallSession = {
+        id: `call-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        conversationId: conv.id,
+        propertyId: conv.propertyId,
+        propertyTitle: conv.propertyTitle || 'Hostel Accommodation',
+        callerId: authUser.id,
+        callerName: authUser.fullName || 'Hostel Ease User',
+        callerRole: authUser.role,
+        callerAvatar: authUser.avatarUrl || null,
+        calleeId,
+        calleeName: calleeUser?.fullName || (isCallerProvider ? 'Student' : 'Verified Agent'),
+        calleeRole: calleeUser?.role || (isCallerProvider ? 'STUDENT' : 'PROVIDER'),
+        calleeAvatar: calleeUser?.avatarUrl || (!isCallerProvider ? conv.propertyCoverImage : null),
+        calleePhone: calleeUser?.phone || null,
+        callType,
+        status: 'RINGING',
+        offer,
+        answer: null,
+        callerIceCandidates: [],
+        calleeIceCandidates: [],
+        createdAt: nowIso,
+        answeredAt: null,
+        endedAt: null,
+        endedBy: null
+      };
+
+      calls.push(newCall);
+      await store.setJSON(CALLS_KEY, calls);
+      return jsonResponse({ call: newCall }, 201);
+    }
+
+    // 2. GET /api/messages/calls/incoming — Poll for any live incoming call ringing for authUser
+    if (pathname === '/api/messages/calls/incoming' && req.method === 'GET') {
+      await touchPresence(store, authUser.id);
+      const incoming = calls
+        .filter((c) => c.calleeId === authUser.id && c.status === 'RINGING')
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0] || null;
+      return jsonResponse({ call: incoming }, 200);
+    }
+
+    // 3. POST /api/messages/calls/:callId/answer — Real Agent/Student answers the call with SDP answer
+    const answerMatch = pathname.match(/^\/api\/messages\/calls\/([^/]+)\/answer$/);
+    if (answerMatch && req.method === 'POST') {
+      const callId = decodeURIComponent(answerMatch[1]);
+      const call = calls.find((c) => c.id === callId);
+      if (!call) return jsonResponse({ error: 'Call session not found' }, 404);
+      if (call.calleeId !== authUser.id) {
+        return jsonResponse({ error: 'Only the called participant can answer this call' }, 403);
+      }
+      if (call.status !== 'RINGING') {
+        return jsonResponse({ error: `Call is no longer ringing (${call.status})`, call }, 409);
+      }
+      let body: any = {};
+      try {
+        body = await req.json();
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON request body' }, 400);
+      }
+      if (!body.answer) {
+        return jsonResponse({ error: 'WebRTC SDP answer is required' }, 400);
+      }
+      call.status = 'ACTIVE';
+      call.answer = body.answer;
+      call.answeredAt = new Date().toISOString();
+      await store.setJSON(CALLS_KEY, calls);
+      return jsonResponse({ call }, 200);
+    }
+
+    // 4. POST /api/messages/calls/:callId/ice — Exchange WebRTC ICE candidates
+    const iceMatch = pathname.match(/^\/api\/messages\/calls\/([^/]+)\/ice$/);
+    if (iceMatch && req.method === 'POST') {
+      const callId = decodeURIComponent(iceMatch[1]);
+      const call = calls.find((c) => c.id === callId);
+      if (!call) return jsonResponse({ error: 'Call session not found' }, 404);
+      if (call.callerId !== authUser.id && call.calleeId !== authUser.id) {
+        return jsonResponse({ error: 'Access denied to this call session' }, 403);
+      }
+      let body: any = {};
+      try {
+        body = await req.json();
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON request body' }, 400);
+      }
+      const candidates = Array.isArray(body.candidates)
+        ? body.candidates
+        : body.candidate
+          ? [body.candidate]
+          : [];
+      if (candidates.length > 0) {
+        if (call.callerId === authUser.id) {
+          call.callerIceCandidates.push(...candidates.slice(0, 25));
+        } else {
+          call.calleeIceCandidates.push(...candidates.slice(0, 25));
+        }
+        await store.setJSON(CALLS_KEY, calls);
+      }
+      return jsonResponse({ success: true }, 200);
+    }
+
+    // 5. POST /api/messages/calls/:callId/end — Hang up, decline, or mark missed
+    const endMatch = pathname.match(/^\/api\/messages\/calls\/([^/]+)\/end$/);
+    if (endMatch && req.method === 'POST') {
+      const callId = decodeURIComponent(endMatch[1]);
+      const call = calls.find((c) => c.id === callId);
+      if (!call) return jsonResponse({ error: 'Call session not found' }, 404);
+      if (call.callerId !== authUser.id && call.calleeId !== authUser.id) {
+        return jsonResponse({ error: 'Access denied to this call session' }, 403);
+      }
+      let body: any = {};
+      try {
+        body = await req.json();
+      } catch {}
+      const reason = String(body.reason || '').toUpperCase();
+      if (call.status === 'RINGING' || call.status === 'ACTIVE') {
+        call.status =
+          reason === 'DECLINED'
+            ? 'DECLINED'
+            : reason === 'MISSED'
+              ? 'MISSED'
+              : 'ENDED';
+        call.endedAt = new Date().toISOString();
+        call.endedBy = authUser.id;
+        await store.setJSON(CALLS_KEY, calls);
+      }
+      return jsonResponse({ call }, 200);
+    }
+
+    // 6. GET /api/messages/calls/:callId — Poll call state, SDP answer & remote ICE candidates
+    const getCallMatch = pathname.match(/^\/api\/messages\/calls\/([^/]+)$/);
+    if (getCallMatch && req.method === 'GET') {
+      const callId = decodeURIComponent(getCallMatch[1]);
+      const call = calls.find((c) => c.id === callId);
+      if (!call) return jsonResponse({ error: 'Call session not found' }, 404);
+      if (call.callerId !== authUser.id && call.calleeId !== authUser.id) {
+        return jsonResponse({ error: 'Access denied to this call session' }, 403);
+      }
+      return jsonResponse({ call }, 200);
+    }
+
+    return jsonResponse({ error: 'Call endpoint not found', path: pathname }, 404);
   }
 
   // =========================================================================

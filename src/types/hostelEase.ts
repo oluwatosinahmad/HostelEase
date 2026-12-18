@@ -386,7 +386,7 @@ export interface MessageItem {
     passcode?: string;
     passcodeExpiry?: string;
     callType?: 'VOICE' | 'VIDEO';
-    callStatus?: 'COMPLETED' | 'MISSED' | 'CANCELLED';
+    callStatus?: 'COMPLETED' | 'MISSED' | 'CANCELLED' | 'DECLINED';
     callDurationSeconds?: number;
     locationLabel?: string;
     locationAddress?: string;

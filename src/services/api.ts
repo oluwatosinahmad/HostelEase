@@ -3465,6 +3465,68 @@ export const api = {
         headers: { ...getAuthHeader() }
       });
       return handleResponse(res);
+    },
+
+    // Real-time Peer-to-Peer WebRTC Call Signaling (Student <-> Real Property Agent)
+    async initiateCall(
+      conversationId: string,
+      callType: 'VOICE' | 'VIDEO',
+      offer: RTCSessionDescriptionInit
+    ): Promise<{ call: any }> {
+      const res = await fetchUserDirectoryApi('/messages/calls/initiate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ conversationId, callType, offer })
+      });
+      return handleResponse(res);
+    },
+
+    async getIncomingCall(): Promise<{ call: any | null }> {
+      const res = await fetchUserDirectoryApi('/messages/calls/incoming', {
+        method: 'GET',
+        headers: { ...getAuthHeader() }
+      });
+      if (!res.ok) return { call: null };
+      return res.json();
+    },
+
+    async getCallState(callId: string): Promise<{ call: any }> {
+      const res = await fetchUserDirectoryApi(`/messages/calls/${encodeURIComponent(callId)}`, {
+        method: 'GET',
+        headers: { ...getAuthHeader() }
+      });
+      return handleResponse(res);
+    },
+
+    async answerCall(callId: string, answer: RTCSessionDescriptionInit): Promise<{ call: any }> {
+      const res = await fetchUserDirectoryApi(`/messages/calls/${encodeURIComponent(callId)}/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ answer })
+      });
+      return handleResponse(res);
+    },
+
+    async sendCallIceCandidate(callId: string, candidate: RTCIceCandidateInit): Promise<{ success: boolean }> {
+      const res = await fetchUserDirectoryApi(`/messages/calls/${encodeURIComponent(callId)}/ice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ candidate })
+      });
+      if (!res.ok) return { success: false };
+      return res.json();
+    },
+
+    async endCall(
+      callId: string,
+      reason?: 'DECLINED' | 'MISSED' | 'CANCELLED' | 'ENDED'
+    ): Promise<{ call: any }> {
+      const res = await fetchUserDirectoryApi(`/messages/calls/${encodeURIComponent(callId)}/end`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ reason })
+      });
+      return handleResponse(res);
     }
   },
 

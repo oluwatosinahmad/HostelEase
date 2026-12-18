@@ -64,6 +64,7 @@ import { formatNaira, formatDistance, calculateHostelTravelTime } from './utils/
 import { HostelDetailModal } from './components/HostelDetailModal';
 import { AIAccommodationAssistantModal } from './components/AIAccommodationAssistantModal';
 import { AIAgentAssistantModal } from './components/AILandlordAssistantModal';
+import { IncomingCallManager } from './components/IncomingCallManager';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MorePageView } from './components/MorePageView';
 import { safeStorage } from './utils/safeStorage';
@@ -2861,6 +2862,9 @@ function MainApp() {
         onOpenAI={handleOpenAI}
         savedCount={savedProperties.length}
       />
+
+      {/* Global Real-Time Incoming Voice & Video Call Manager (Rings Real Agent / Student Anywhere in App) */}
+      <IncomingCallManager onShowToast={showToast} />
     </div>
   );
 }

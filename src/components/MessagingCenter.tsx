@@ -257,8 +257,29 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   const [activeEmojiGroupIdx, setActiveEmojiGroupIdx] = useState<number>(0);
   const [newChatSearch, setNewChatSearch] = useState<string>('');
   const [showMobilePropertyBar, setShowMobilePropertyBar] = useState<boolean>(true);
+  const [mobileViewportHeight, setMobileViewportHeight] = useState<number | null>(null);
   const imageUploadInputRef = useRef<HTMLInputElement>(null);
   const docUploadInputRef = useRef<HTMLInputElement>(null);
+
+  // Track real mobile visual viewport height (iOS Safari & Android keyboard safe!)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const updateViewport = () => {
+      if (window.innerWidth < 768) {
+        const vv = window.visualViewport;
+        setMobileViewportHeight(Math.round(vv ? vv.height : window.innerHeight));
+      } else {
+        setMobileViewportHeight(null);
+      }
+    };
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
+    window.visualViewport?.addEventListener('resize', updateViewport);
+    return () => {
+      window.removeEventListener('resize', updateViewport);
+      window.visualViewport?.removeEventListener('resize', updateViewport);
+    };
+  }, []);
 
   // Advanced Snapchat / iMessage Features
   const [isTyping, setIsTyping] = useState<boolean>(false);
@@ -1526,10 +1547,12 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
   const handleCallEnded = async (summary: {
     conversationId: string;
     callType: 'VOICE' | 'VIDEO';
-    callStatus: 'COMPLETED' | 'MISSED' | 'CANCELLED';
+    callStatus: 'COMPLETED' | 'MISSED' | 'CANCELLED' | 'DECLINED';
     durationSeconds: number;
+    shouldLogMessage?: boolean;
   }) => {
     setActiveCall(null);
+    if (summary.shouldLogMessage === false) return;
     const label = summary.callType === 'VIDEO' ? 'Video call' : 'Voice call';
     const durMins = Math.floor(summary.durationSeconds / 60);
     const durRem = summary.durationSeconds % 60;
@@ -1539,7 +1562,13 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
     const content =
       summary.callStatus === 'COMPLETED'
         ? `${summary.callType === 'VIDEO' ? '📹' : '📞'} ${label} • ${durFormatted || 'Connected'}`
-        : `${summary.callType === 'VIDEO' ? '📹' : '📞'} ${label} • ${summary.callStatus === 'MISSED' ? 'No answer' : 'Cancelled'}`;
+        : `${summary.callType === 'VIDEO' ? '📹' : '📞'} ${label} • ${
+            summary.callStatus === 'DECLINED'
+              ? 'Declined'
+              : summary.callStatus === 'MISSED'
+                ? 'No answer'
+                : 'Cancelled'
+          }`;
 
     try {
       const res = await api.messages.sendMessage(summary.conversationId, content, 'CALL_EVENT', {
@@ -1804,7 +1833,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
       data-chat-theme={chatTheme}
       className={`${
         isMobileThreadActive
-          ? 'fixed inset-0 z-40 md:static md:inset-auto md:z-auto md:max-w-7xl md:mx-auto md:px-4 lg:px-6 md:pt-4 md:pb-4'
+          ? 'fixed inset-0 z-[60] md:static md:inset-auto md:z-auto md:max-w-7xl md:mx-auto md:px-4 lg:px-6 md:pt-4 md:pb-4'
           : 'max-w-7xl mx-auto px-0 sm:px-4 lg:px-6 pt-0 sm:pt-4 pb-16 md:pb-4'
       }`}
     >
@@ -1824,11 +1853,12 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
         className="hidden"
       />
 
-      {/* WhatsApp-Grade Docked Messenger Shell (Native Fullscreen on Phones, Crisp Split-Pane on Desktop) */}
+      {/* WhatsApp-Grade Docked Messenger Shell (Native Fullscreen on Phones ABOVE MobileBottomNav, Crisp Split-Pane on Desktop) */}
       <div
-        className={`overflow-hidden grid grid-cols-1 md:grid-cols-12 transition-colors duration-200 ${
+        style={isMobileThreadActive && mobileViewportHeight ? { height: `${mobileViewportHeight}px` } : undefined}
+        className={`overflow-hidden flex flex-col md:grid md:grid-cols-12 transition-colors duration-200 ${
           isMobileThreadActive
-            ? 'h-[100dvh] md:h-[calc(100vh-5.5rem)] md:max-h-[880px] rounded-none md:rounded-3xl border-0 md:border shadow-none md:shadow-2xl'
+            ? 'h-[100dvh] w-full md:h-[calc(100vh-5.5rem)] md:max-h-[880px] rounded-none md:rounded-3xl border-0 md:border shadow-none md:shadow-2xl'
             : 'h-[calc(100dvh-7.5rem)] sm:h-[calc(100vh-5.5rem)] md:max-h-[880px] rounded-none sm:rounded-3xl border-y sm:border shadow-none sm:shadow-2xl'
         } ${
           isDarkChat
@@ -1840,7 +1870,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
         {/* LEFT COLUMN: WHATSAPP CONVERSATION LIST (LIGHT & DARK MODE)               */}
         {/* ========================================================================= */}
         <div
-          className={`md:col-span-4 border-r flex flex-col relative min-h-0 ${
+          className={`flex-1 md:flex-none md:col-span-4 border-r flex flex-col relative min-h-0 ${
             isDarkChat ? 'bg-[#111b21] border-[#2a3942]' : 'bg-white border-slate-200'
           } ${isMobileThreadActive ? 'hidden md:flex' : 'flex'}`}
         >
@@ -2205,7 +2235,7 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
         {/* RIGHT COLUMN: WHATSAPP CHAT STREAM (LIGHT & DARK MODE + VOICE/VIDEO CALL) */}
         {/* ========================================================================= */}
         <div
-          className={`md:col-span-8 flex flex-col relative overflow-hidden min-h-0 ${
+          className={`flex-1 md:flex-none md:col-span-8 flex flex-col relative overflow-hidden min-h-0 w-full ${
             isDarkChat ? 'bg-[#0b141a]' : 'bg-[#efeae2]'
           } ${!isMobileThreadActive ? 'hidden md:flex' : 'flex'}`}
         >
@@ -3174,9 +3204,11 @@ export const MessagingCenter: React.FC<MessagingCenterProps> = ({
                                     <p className={`text-[10px] font-semibold ${isDarkChat ? 'text-[#8696a0]' : 'text-slate-600'}`}>
                                       {msg.metadata?.callStatus === 'COMPLETED'
                                         ? `Duration: ${Math.floor((msg.metadata?.callDurationSeconds || 0) / 60)}m ${(msg.metadata?.callDurationSeconds || 0) % 60}s`
-                                        : msg.metadata?.callStatus === 'MISSED'
-                                          ? 'No answer'
-                                          : 'Cancelled'}
+                                        : msg.metadata?.callStatus === 'DECLINED'
+                                          ? 'Declined'
+                                          : msg.metadata?.callStatus === 'MISSED'
+                                            ? 'No answer'
+                                            : 'Cancelled'}
                                     </p>
                                   </div>
                                   <button
