@@ -1,17 +1,31 @@
 # Netlify Production Routing Rules
-# Durable Authentication, Messaging, Presence & Admin User Directory (Netlify Functions + Netlify Blobs)
-/api/auth/*            /.netlify/functions/user-directory/api/auth/:splat            200!
-/api/messages/*        /.netlify/functions/user-directory/api/messages/:splat        200!
-/api/presence/*        /.netlify/functions/user-directory/api/presence/:splat        200!
-/api/student/profile   /.netlify/functions/user-directory/api/student/profile        200!
-/api/admin/users       /.netlify/functions/user-directory/api/admin/users            200!
-/api/admin/users/*     /.netlify/functions/user-directory/api/admin/users/:splat     200!
-/api/admin/providers   /.netlify/functions/user-directory/api/admin/providers        200!
-/api/admin/dashboard   /.netlify/functions/user-directory/api/admin/dashboard        200!
+# Durable Authentication, Messaging, Presence, Hostels, 4K Videos & Admin Verification (Netlify Functions + Netlify Blobs)
+/api/auth/*                       /.netlify/functions/user-directory/api/auth/:splat                       200!
+/api/messages/*                   /.netlify/functions/user-directory/api/messages/:splat                   200!
+/api/presence/*                   /.netlify/functions/user-directory/api/presence/:splat                   200!
+/api/student/profile              /.netlify/functions/user-directory/api/student/profile                   200!
+/api/provider/properties          /.netlify/functions/user-directory/api/provider/properties               200!
+/api/provider/properties/*        /.netlify/functions/user-directory/api/provider/properties/:splat        200!
+/api/provider/dashboard           /.netlify/functions/user-directory/api/provider/dashboard                200!
+/api/provider/videos              /.netlify/functions/user-directory/api/provider/videos                   200!
+/api/provider/videos/*            /.netlify/functions/user-directory/api/provider/videos/:splat            200!
+/api/videos/*                     /.netlify/functions/user-directory/api/videos/:splat                     200!
+/api/properties                   /.netlify/functions/user-directory/api/properties                        200!
+/api/properties/*                 /.netlify/functions/user-directory/api/properties/:splat                 200!
+/api/upload/*                     /.netlify/functions/user-directory/api/upload/:splat                     200!
+/api/uploads/*                    /.netlify/functions/user-directory/api/uploads/:splat                    200!
+/api/admin/users                  /.netlify/functions/user-directory/api/admin/users                       200!
+/api/admin/users/*                /.netlify/functions/user-directory/api/admin/users/:splat                200!
+/api/admin/providers              /.netlify/functions/user-directory/api/admin/providers                   200!
+/api/admin/dashboard              /.netlify/functions/user-directory/api/admin/dashboard                   200!
+/api/admin/hostels                /.netlify/functions/user-directory/api/admin/hostels                     200!
+/api/admin/verification/*         /.netlify/functions/user-directory/api/admin/verification/:splat         200!
+/api/admin/videos                 /.netlify/functions/user-directory/api/admin/videos                      200!
+/api/admin/videos/*               /.netlify/functions/user-directory/api/admin/videos/:splat               200!
 
 # Remaining Platform API & Uploads
-/api/*                 https://hostelease.oluwatosinahmad.workers.dev/api/:splat     200!
-/uploads/*             https://hostelease.oluwatosinahmad.workers.dev/uploads/:splat 200
+/api/*                            https://hostelease.oluwatosinahmad.workers.dev/api/:splat                200!
+/uploads/*                        https://hostelease.oluwatosinahmad.workers.dev/uploads/:splat            200
 
 # SPA Fallback
-/*                     /index.html                                                   200
+/*                                /index.html                                                              200

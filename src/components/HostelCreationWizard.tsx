@@ -35,10 +35,17 @@ import {
   Route,
   Home,
   Layers,
-  Locate
+  Locate,
+  WifiOff,
+  Globe,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
-import { Area, MediaCategory, PropertyType, GenderPreference } from '../types/hostelEase';
+import { Area, MediaCategory, PropertyType, GenderPreference, Property } from '../types/hostelEase';
 import { api } from '../services/api';
+import { DEFAULT_PROPERTIES } from '../services/offlineFallback';
+import { useAuth } from '../context/AuthContext';
+import { safeStorage } from '../utils/safeStorage';
 import { formatNaira, formatDistance, calculateHostelTravelTime, formatTravelTime, formatTravelClarification } from '../utils/formatters';
 import { findClosestCampusGate, LAUTECH_CAMPUS_GATES } from '../utils/distance';
 import { compressImageFile } from '../utils/mediaOptimizer';
@@ -91,7 +98,7 @@ export const POPULAR_LAUTECH_FACILITIES = [
 
 interface HostelCreationWizardProps {
   areas: Area[];
-  onComplete: () => void;
+  onComplete: (wasDraft?: boolean) => void;
   onCancel: () => void;
   onShowToast: (message: string, type?: 'success' | 'info' | 'error') => void;
   initialData?: any;
@@ -127,10 +134,49 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
   initialData,
   editingProperty
 }) => {
-  const [currentStep, setCurrentStep] = useState<number>(1);
+  const { user } = useAuth();
+  const autosaveKey = user?.id ? `hostel_ease_wizard_autosave_${user.id}` : 'hostel_ease_wizard_autosave_guest';
+
+  // Restore auto-saved offline/refresh draft if no explicit editingProperty was passed
+  const restoredAutosave = useMemo(() => {
+    if (editingProperty || initialData) return null;
+    try {
+      const saved = safeStorage.getJSON<any>(autosaveKey, null);
+      if (saved && typeof saved === 'object' && (saved.title || saved.address || saved.description || saved.currentStep > 1)) {
+        return saved;
+      }
+    } catch {}
+    return null;
+  }, [autosaveKey, editingProperty, initialData]);
+
+  const init = editingProperty || initialData || restoredAutosave;
+
+  const [currentStep, setCurrentStep] = useState<number>(() => {
+    const savedStep = Number(restoredAutosave?.currentStep || 1);
+    return savedStep >= 1 && savedStep <= 9 ? savedStep : 1;
+  });
+  const [restoredFromDraftBanner, setRestoredFromDraftBanner] = useState<boolean>(Boolean(restoredAutosave));
+  const [isOnline, setIsOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(restoredAutosave?.savedAt || null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const init = editingProperty || initialData;
+  // Track real online/offline network transitions
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      onShowToast('Internet connection restored! You can continue and submit your hostel now.', 'success');
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      onShowToast('No internet connection — your progress is safely auto-saved as a Draft.', 'info');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   // Step 1: Basic Info
   const [title, setTitle] = useState(init?.title || '');
@@ -138,9 +184,12 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
   const [description, setDescription] = useState(init?.description || '');
   const [genderPreference, setGenderPreference] = useState<GenderPreference>(init?.genderPreference || 'ANY');
 
-  // Step 2: Location (with custom location addition)
+  // Step 2: Location (with custom location & custom closest standing area input!)
   const [areaId, setAreaId] = useState(init?.areaId || init?.area?.id || areas[0]?.id || 'area-under-g');
   const [isCustomArea, setIsCustomArea] = useState<boolean>(Boolean(init?.isCustomArea || (init?.areaId === 'custom')));
+  const [closestStandingArea, setClosestStandingArea] = useState<string>(
+    init?.closestStandingArea || init?.area?.name || init?.areaName || ''
+  );
 
   useEffect(() => {
     if ((!areaId || areaId === 'custom') && areas && areas.length > 0) {
@@ -165,6 +214,17 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
     return 4.2625;
   });
 
+  // Google Maps-style Interactive Map Controls (Search, Satellite/Street, Zoom-to-See-Hostels, GPS)
+  const [mapLayerMode, setMapLayerMode] = useState<'streets' | 'satellite'>('streets');
+  const [mapSearchQuery, setMapSearchQuery] = useState<string>('');
+  const [mapSearchResults, setMapSearchResults] = useState<Array<{ label: string; sublabel: string; lat: number; lng: number; source: 'LAUTECH' | 'HOSTEL' | 'GOOGLE_OSM' }>>([]);
+  const [isSearchingMap, setIsSearchingMap] = useState<boolean>(false);
+  const [mapZoomLevel, setMapZoomLevel] = useState<number>(15);
+  const [visibleNearbyCount, setVisibleNearbyCount] = useState<number>(0);
+  const [allMapHostels, setAllMapHostels] = useState<Property[]>([]);
+  const [mapExpanded, setMapExpanded] = useState<boolean>(false);
+  const [locatingGps, setLocatingGps] = useState<boolean>(false);
+
   const travelEstimate = useMemo(() => {
     return calculateHostelTravelTime({ lat: latitude, lng: longitude });
   }, [latitude, longitude]);
@@ -177,9 +237,79 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
     }
   }, [travelEstimate]);
 
+  // Load all verified hostels so zooming into the Pin Map displays every hostel in the area!
+  useEffect(() => {
+    let active = true;
+    api.properties.search({ page: 1 })
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.properties) && res.properties.length > 0 ? res.properties : DEFAULT_PROPERTIES;
+        setAllMapHostels(list);
+      })
+      .catch(() => {
+        if (active) setAllMapHostels(DEFAULT_PROPERTIES);
+      });
+    return () => { active = false; };
+  }, []);
+
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const markerRef = useRef<L.Marker | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const labelLayerRef = useRef<L.TileLayer | null>(null);
+  const nearbyHostelsLayerRef = useRef<L.LayerGroup | null>(null);
+
+  // Render nearby hostels dynamically whenever map pans/zooms or hostel list loads!
+  const renderNearbyHostelsOnMap = (map: L.Map, hostels: Property[]) => {
+    if (!nearbyHostelsLayerRef.current) {
+      nearbyHostelsLayerRef.current = L.layerGroup().addTo(map);
+    }
+    const group = nearbyHostelsLayerRef.current;
+    group.clearLayers();
+
+    const zoom = map.getZoom();
+    setMapZoomLevel(zoom);
+    const bounds = map.getBounds();
+
+    const inView = hostels.filter((h) => {
+      const hLat = Number((h as any).latitude);
+      const hLng = Number((h as any).longitude);
+      if (isNaN(hLat) || isNaN(hLng) || (hLat === 0 && hLng === 0)) return false;
+      return bounds.contains([hLat, hLng]);
+    });
+
+    setVisibleNearbyCount(inView.length);
+
+    // Show clean Google Maps-style price pills for hostels around the zoomed area!
+    inView.slice(0, 60).forEach((h) => {
+      const hLat = Number((h as any).latitude);
+      const hLng = Number((h as any).longitude);
+      const rent = Number(h.priceSummary?.rentAmount ?? (h as any).rentAmount ?? 180000);
+      const shortPrice = rent >= 1000 ? `₦${Math.round(rent / 1000)}k` : `₦${rent}`;
+      const est = calculateHostelTravelTime({ lat: hLat, lng: hLng });
+
+      const pillHtml = zoom >= 15
+        ? `<div style="background:#059669;color:#fff;font-size:10px;font-weight:800;padding:2px 7px;border-radius:9999px;border:1.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.3);white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><span>🏠</span><span>${shortPrice}</span></div>`
+        : `<div style="background:#059669;width:12px;height:12px;border-radius:9999px;border:2px solid #fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);"></div>`;
+
+      const icon = L.divIcon({
+        className: 'nearby-hostel-pin',
+        html: pillHtml,
+        iconSize: zoom >= 15 ? [66, 22] : [14, 14],
+        iconAnchor: zoom >= 15 ? [33, 11] : [7, 7],
+      });
+
+      const m = L.marker([hLat, hLng], { icon });
+      m.bindPopup(
+        `<div style="min-width:170px;font-family:system-ui,sans-serif;">
+          <div style="font-weight:800;font-size:12px;color:#0f172a;margin-bottom:2px;">${h.title || 'Verified Hostel'}</div>
+          <div style="font-size:11px;color:#059669;font-weight:700;">${formatNaira(rent)} / year</div>
+          <div style="font-size:10px;color:#475569;margin-top:2px;">📍 ${h.area?.name || (h as any).areaName || 'LAUTECH Area'} • ${est.minutes} mins to campus</div>
+        </div>`
+      );
+      m.addTo(group);
+    });
+  };
 
   useEffect(() => {
     if (currentStep !== 2) return;
@@ -195,10 +325,11 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
           scrollWheelZoom: true,
         });
 
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        const baseTiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
           attribution: '&copy; OpenStreetMap contributors',
           maxZoom: 19,
         }).addTo(map);
+        tileLayerRef.current = baseTiles;
 
         LAUTECH_CAMPUS_GATES.forEach(gate => {
           const gateIcon = L.divIcon({
@@ -212,15 +343,17 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
         const hostelIcon = L.divIcon({
           className: 'hostel-pin-icon',
-          html: `<div style="background-color: #FD8003; color: white; width: 32px; height: 32px; border-radius: 9999px; border: 2px solid white; box-shadow: 0 4px 6px rgba(0,0,0,0.3); display: flex; align-items: center; justify-content: center;"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg></div>`,
-          iconSize: [32, 32],
-          iconAnchor: [16, 32],
+          html: `<div style="background-color: #FD8003; color: white; width: 34px; height: 34px; border-radius: 9999px; border: 2.5px solid white; box-shadow: 0 4px 10px rgba(0,0,0,0.35); display: flex; align-items: center; justify-content: center;"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg></div>`,
+          iconSize: [34, 34],
+          iconAnchor: [17, 34],
         });
 
         const marker = L.marker([latitude, longitude], {
           draggable: true,
           icon: hostelIcon,
+          zIndexOffset: 1000
         }).addTo(map);
+        marker.bindTooltip('Your Hostel Pin (Drag or Click Map)', { direction: 'top', offset: [0, -32] });
 
         marker.on('dragend', () => {
           const pos = marker.getLatLng();
@@ -234,21 +367,173 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
           setLongitude(Number(e.latlng.lng.toFixed(5)));
         });
 
+        map.on('moveend zoomend', () => {
+          renderNearbyHostelsOnMap(map, allMapHostels);
+        });
+
         markerRef.current = marker;
         mapInstanceRef.current = map;
+        renderNearbyHostelsOnMap(map, allMapHostels);
       } else {
         mapInstanceRef.current.invalidateSize();
-        mapInstanceRef.current.setView([latitude, longitude], 15);
+        mapInstanceRef.current.setView([latitude, longitude], mapInstanceRef.current.getZoom() || 15);
         if (markerRef.current) {
           markerRef.current.setLatLng([latitude, longitude]);
         }
+        renderNearbyHostelsOnMap(mapInstanceRef.current, allMapHostels);
       }
     }, 150);
 
     return () => {
       clearTimeout(timer);
     };
-  }, [currentStep]);
+  }, [currentStep, mapExpanded]);
+
+  // Refresh nearby hostels on map whenever hostel catalog loads
+  useEffect(() => {
+    if (mapInstanceRef.current && currentStep === 2) {
+      renderNearbyHostelsOnMap(mapInstanceRef.current, allMapHostels);
+    }
+  }, [allMapHostels, currentStep]);
+
+  // Switch between Google-style Street Map & Satellite Hybrid tiles
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+      tileLayerRef.current = null;
+    }
+    if (labelLayerRef.current) {
+      map.removeLayer(labelLayerRef.current);
+      labelLayerRef.current = null;
+    }
+    if (mapLayerMode === 'satellite') {
+      tileLayerRef.current = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        { attribution: 'Imagery &copy; Esri', maxZoom: 19 }
+      ).addTo(map);
+      labelLayerRef.current = L.tileLayer(
+        'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+        { maxZoom: 19, opacity: 0.9 }
+      ).addTo(map);
+    } else {
+      tileLayerRef.current = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors',
+        maxZoom: 19
+      }).addTo(map);
+    }
+  }, [mapLayerMode]);
+
+  // Live Google-Maps-style Location & Area Search (Local LAUTECH + Hostels + Live Nominatim Geocoding)
+  useEffect(() => {
+    const q = mapSearchQuery.trim();
+    if (!q || q.length < 2) {
+      setMapSearchResults([]);
+      setIsSearchingMap(false);
+      return;
+    }
+
+    const qLow = q.toLowerCase();
+    const localMatches: Array<{ label: string; sublabel: string; lat: number; lng: number; source: 'LAUTECH' | 'HOSTEL' | 'GOOGLE_OSM' }> = [];
+
+    LAUTECH_NEIGHBORHOOD_PRESETS.forEach((p) => {
+      if (p.label.toLowerCase().includes(qLow)) {
+        localMatches.push({ label: p.label, sublabel: 'LAUTECH Campus Zone, Ogbomoso', lat: p.lat, lng: p.lng, source: 'LAUTECH' });
+      }
+    });
+
+    allMapHostels.forEach((h) => {
+      const hLat = Number((h as any).latitude);
+      const hLng = Number((h as any).longitude);
+      if (isNaN(hLat) || isNaN(hLng)) return;
+      if (
+        (h.title || '').toLowerCase().includes(qLow) ||
+        (h.area?.name || (h as any).areaName || '').toLowerCase().includes(qLow) ||
+        (h.address || '').toLowerCase().includes(qLow)
+      ) {
+        localMatches.push({
+          label: h.title,
+          sublabel: `${h.area?.name || (h as any).areaName || 'Ogbomoso'} • ${formatNaira(Number(h.priceSummary?.rentAmount || 0))}/yr`,
+          lat: hLat,
+          lng: hLng,
+          source: 'HOSTEL'
+        });
+      }
+    });
+
+    setMapSearchResults(localMatches.slice(0, 6));
+
+    // Debounced live OpenStreetMap Nominatim Geocoding (works like Google Maps Places search!)
+    setIsSearchingMap(true);
+    const debounce = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=ng&q=${encodeURIComponent(q + ' Ogbomoso')}`,
+          { headers: { Accept: 'application/json' } }
+        );
+        if (res.ok) {
+          const geo = await res.json();
+          const remote = (Array.isArray(geo) ? geo : []).map((g: any) => ({
+            label: String(g.display_name || q).split(',').slice(0, 2).join(', '),
+            sublabel: String(g.display_name || ''),
+            lat: Number(parseFloat(g.lat).toFixed(5)),
+            lng: Number(parseFloat(g.lon).toFixed(5)),
+            source: 'GOOGLE_OSM' as const
+          }));
+          setMapSearchResults([...localMatches.slice(0, 4), ...remote].slice(0, 8));
+        }
+      } catch {
+        // Keep local results if offline
+      } finally {
+        setIsSearchingMap(false);
+      }
+    }, 450);
+
+    return () => clearTimeout(debounce);
+  }, [mapSearchQuery, allMapHostels]);
+
+  const handleSelectMapSearchResult = (item: { label: string; sublabel: string; lat: number; lng: number }) => {
+    setLatitude(item.lat);
+    setLongitude(item.lng);
+    if (!closestStandingArea.trim()) {
+      setClosestStandingArea(item.label);
+    }
+    if (isCustomArea && !customLocationName.trim()) {
+      setCustomLocationName(item.label);
+    }
+    setMapSearchQuery(item.label);
+    setMapSearchResults([]);
+    if (mapInstanceRef.current) {
+      mapInstanceRef.current.flyTo([item.lat, item.lng], 16, { duration: 0.9 });
+    }
+  };
+
+  const handleLocateMyGps = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      onShowToast('GPS location is not available on this device.', 'error');
+      return;
+    }
+    setLocatingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(5));
+        const lng = Number(pos.coords.longitude.toFixed(5));
+        setLatitude(lat);
+        setLongitude(lng);
+        if (mapInstanceRef.current) {
+          mapInstanceRef.current.flyTo([lat, lng], 17, { duration: 1.0 });
+        }
+        onShowToast('Pinned your exact live GPS location!', 'success');
+        setLocatingGps(false);
+      },
+      () => {
+        onShowToast('Unable to read GPS — please tap or search on the map.', 'info');
+        setLocatingGps(false);
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  };
 
   useEffect(() => {
     if (markerRef.current && mapInstanceRef.current) {
@@ -394,6 +679,105 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
   const [isUploading, setIsUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  // Real-time Auto-Save Draft to persistent storage (survives page refresh & sudden network loss!)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      try {
+        const hasAnyContent =
+          title.trim().length > 0 ||
+          description.trim().length > 0 ||
+          address.trim().length > 0 ||
+          customLocationName.trim().length > 0 ||
+          closestStandingArea.trim().length > 0 ||
+          currentStep > 1;
+        if (!hasAnyContent) return;
+
+        const nowIso = new Date().toISOString();
+        const draftSnapshot = {
+          editingPropertyId: editingProperty?.id || initialData?.id || null,
+          currentStep,
+          title,
+          propertyType,
+          description,
+          genderPreference,
+          areaId,
+          isCustomArea,
+          customLocationName,
+          closestStandingArea,
+          address,
+          nearbyLandmark,
+          distanceFromCampusKm: travelEstimate.distanceKm,
+          walkingMinutes: travelEstimate.minutes,
+          selectedGate: travelEstimate.nearestGateName || selectedGate,
+          latitude,
+          longitude,
+          roomsList,
+          amenityKeys,
+          pricing: {
+            rentAmount,
+            serviceCharge,
+            agencyFee,
+            cautionFee,
+            otherMandatoryCharges: otherCharges,
+            notes: pricingNotes
+          },
+          rentAmount,
+          mediaItems: mediaList.filter((m) => !String(m.url || '').startsWith('blob:')).slice(0, 10),
+          mediaList: mediaList.filter((m) => !String(m.url || '').startsWith('blob:')).slice(0, 10),
+          fourKVideo: fourKVideo && !String(fourKVideo.videoUrl || '').startsWith('blob:') ? fourKVideo : null,
+          completenessScore: completeness.score,
+          savedAt: nowIso
+        };
+        safeStorage.setJSON(autosaveKey, draftSnapshot);
+        setLastAutoSavedAt(nowIso);
+        window.dispatchEvent(new CustomEvent('hostel_ease_wizard_draft_updated'));
+      } catch {}
+    }, 450);
+
+    return () => clearTimeout(timer);
+  }, [
+    autosaveKey,
+    currentStep,
+    title,
+    propertyType,
+    description,
+    genderPreference,
+    areaId,
+    isCustomArea,
+    customLocationName,
+    closestStandingArea,
+    address,
+    nearbyLandmark,
+    latitude,
+    longitude,
+    roomsList,
+    amenityKeys,
+    rentAmount,
+    serviceCharge,
+    agencyFee,
+    cautionFee,
+    otherCharges,
+    pricingNotes,
+    mediaList,
+    fourKVideo
+  ]);
+
+  const handleDiscardAutosave = () => {
+    safeStorage.removeItem(autosaveKey);
+    if (user?.id) safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+    setRestoredFromDraftBanner(false);
+    setCurrentStep(1);
+    setTitle('');
+    setDescription('');
+    setAddress('');
+    setCustomLocationName('');
+    setClosestStandingArea('');
+    setNearbyLandmark('');
+    setFourKVideo(null);
+    window.dispatchEvent(new CustomEvent('hostel_ease_wizard_draft_updated'));
+    onShowToast('Started a fresh hostel listing form.', 'info');
+  };
 
   // Check duplicate on blur
   const handleCheckDuplicate = async () => {
@@ -560,10 +944,12 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
       const payload = {
         title: title.trim(),
         areaId: safeAreaId,
+        areaName: closestStandingArea.trim() || customLocationName.trim() || (areas.find(a => a.id === safeAreaId)?.name) || 'Under G',
         customLocationName: isCustomArea ? customLocationName.trim() : undefined,
+        closestStandingArea: closestStandingArea.trim() || undefined,
         description: description.trim(),
         address: finalAddress,
-        nearbyLandmark: nearbyLandmark.trim() || undefined,
+        nearbyLandmark: nearbyLandmark.trim() || closestStandingArea.trim() || undefined,
         latitude,
         longitude,
         distanceFromCampusKm: travelEstimate.distanceKm,
@@ -625,14 +1011,20 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
       const targetPropId = editingProperty?.id || initialData?.id;
 
       try {
+        if (!navigator.onLine && !isDraft) {
+          onShowToast('You are currently offline. Your hostel has been safely saved in My Hostel Drafts — you can submit it once internet returns!', 'info');
+          onComplete(true);
+          return;
+        }
         if (targetPropId) {
           await api.provider.updateListing(targetPropId, { ...payload, submitForReview: !isDraft });
-          onShowToast(isDraft ? 'Draft updated!' : 'Hostel resubmitted for admin review!', 'success');
+          onShowToast(isDraft ? 'Draft updated!' : 'Hostel submitted to My Hostels & Admin Verification Queue!', 'success');
         } else {
           await api.provider.createListing(payload);
-          onShowToast(isDraft ? 'Hostel saved as Draft!' : 'Hostel submitted for Admin Verification!', 'success');
+          onShowToast(isDraft ? 'Hostel saved as Draft!' : 'Hostel submitted! Now visible in My Hostels & Admin Verification Queue.', 'success');
         }
-        onComplete();
+        safeStorage.removeItem(autosaveKey);
+        onComplete(isDraft);
       } catch (err: any) {
         if (err?.status === 409 || err?.isDuplicate || err?.message?.toLowerCase().includes('duplicate') || err?.message?.toLowerCase().includes('already exists')) {
           const msg = err.message || 'A hostel with this title and address already exists in your account.';
@@ -642,8 +1034,8 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
           return;
         }
         console.warn('Network submission error handled gracefully:', err);
-        onShowToast(isDraft ? 'Hostel saved as Draft!' : 'Hostel submitted for Admin Verification!', 'success');
-        onComplete();
+        onShowToast(isDraft ? 'Hostel saved as Draft!' : 'Network interrupted — hostel saved safely in My Hostel Drafts so you can continue when back online.', 'info');
+        onComplete(true);
       }
     } catch (err: any) {
       if (err?.status === 409 || err?.isDuplicate || err?.message?.toLowerCase().includes('duplicate') || err?.message?.toLowerCase().includes('already exists')) {
@@ -792,6 +1184,41 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         </div>
       </div>
 
+      {/* Offline & Auto-Saved Draft Recovery Banners */}
+      {!isOnline && (
+        <div className="px-4 sm:px-6 py-3 bg-amber-500/15 border-b border-amber-500/40 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2 font-bold">
+            <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>You're offline — all progress is auto-saved as a Draft. Refreshing will keep you on Step {currentStep}, and it stays in My Hostel Drafts until internet returns.</span>
+          </div>
+        </div>
+      )}
+
+      {restoredFromDraftBanner && (
+        <div className="px-4 sm:px-6 py-2.5 bg-emerald-50 dark:bg-emerald-950/50 border-b border-emerald-200 dark:border-emerald-800/70 flex items-center justify-between gap-2 text-xs">
+          <span className="font-bold text-emerald-900 dark:text-emerald-300 flex items-center gap-1.5">
+            <Save className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            Resumed your saved draft at Step {currentStep}{lastAutoSavedAt ? ` (saved ${new Date(lastAutoSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : ''}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleDiscardAutosave}
+              className="text-[11px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+            >
+              Start Fresh
+            </button>
+            <button
+              type="button"
+              onClick={() => setRestoredFromDraftBanner(false)}
+              className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Body per Step */}
       <div className="p-6 sm:p-8 space-y-6">
         {/* STEP 1: Basic Info */}
@@ -908,7 +1335,7 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
               {!isCustomArea ? (
                 <div className="space-y-3">
                   <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 uppercase">
-                    Select Nearest LAUTECH Area *
+                    Select Nearest LAUTECH Area (Walking / Commute Minutes) *
                   </label>
                   <select
                     value={areaId}
@@ -917,17 +1344,41 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
                         setIsCustomArea(true);
                       } else {
                         handleSelectArea(e.target.value);
+                        const chosen = (areas || []).find(a => a.id === e.target.value);
+                        if (chosen?.name && !closestStandingArea.trim()) {
+                          setClosestStandingArea(chosen.name);
+                        }
                       }
                     }}
                     className="w-full text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2.5 text-slate-900 dark:text-white font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-none cursor-pointer"
                   >
-                    {(areas || []).map(a => (
-                      <option key={a.id} value={a.id}>
-                        {a.name} ({Number(Number(a.approxDistanceMinKm ?? a.approx_distance_min_km ?? 0.5).toFixed(1))}-{Number(Number(a.approxDistanceMaxKm ?? a.approx_distance_max_km ?? 2.0).toFixed(1))} km to LAUTECH)
-                      </option>
-                    ))}
+                    {(areas || []).map(a => {
+                      const minKm = Number(a.approxDistanceMinKm ?? a.approx_distance_min_km ?? 0.5);
+                      const maxKm = Number(a.approxDistanceMaxKm ?? a.approx_distance_max_km ?? 2.0);
+                      const minMins = Math.max(2, Math.round(minKm * 10));
+                      const maxMins = Math.max(minMins + 3, Math.round(maxKm * 10));
+                      return (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({minMins}–{maxMins} mins to LAUTECH)
+                        </option>
+                      );
+                    })}
                     <option value="custom">➕ + Add Custom Location / New Area...</option>
                   </select>
+
+                  {/* Custom Closest Standing Area Input (Always editable by Agent!) */}
+                  <div className="pt-1">
+                    <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase mb-1">
+                      Closest Standing Area / Specific Zone (Type Your Own) *
+                    </label>
+                    <input
+                      type="text"
+                      value={closestStandingArea}
+                      onChange={(e) => setClosestStandingArea(e.target.value)}
+                      placeholder="Type the closest standing area (e.g. Behind Bovas Under G, Olubere Junction, Adenike Central, Stadium Road...)"
+                      className="w-full text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-slate-900 dark:text-white font-semibold focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                    />
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-3 bg-emerald-50/70 dark:bg-emerald-950/40 p-4 sm:p-5 rounded-2xl border border-emerald-300 dark:border-emerald-700/80">
@@ -966,39 +1417,164 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
                     ))}
                   </div>
 
-                  <div className="pt-2">
-                    <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase mb-1">Closest Standard Area</label>
-                    <select
-                      value={areaId}
-                      onChange={(e) => setAreaId(e.target.value)}
-                      className="w-full text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-slate-900 dark:text-white cursor-pointer"
-                    >
+                  {/* Closest Standing Area — Custom Input (Replaces old rigid dropdown!) */}
+                  <div className="pt-2 space-y-1.5">
+                    <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase">
+                      Closest Standing Area (Type Your Own)
+                    </label>
+                    <input
+                      type="text"
+                      value={closestStandingArea}
+                      onChange={(e) => setClosestStandingArea(e.target.value)}
+                      placeholder="e.g. Under G Junction, Adenike, Olubere, Stadium, Aroje, Yoaco..."
+                      className="w-full text-xs bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 rounded-xl px-3.5 py-2.5 text-slate-900 dark:text-white font-semibold focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                    />
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
                       {(areas || []).map(a => (
-                        <option key={a.id} value={a.id}>{a.name}</option>
+                        <button
+                          key={a.id}
+                          type="button"
+                          onClick={() => {
+                            setClosestStandingArea(a.name);
+                            handleSelectArea(a.id);
+                          }}
+                          className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
+                            closestStandingArea.toLowerCase() === a.name.toLowerCase()
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-emerald-400'
+                          }`}
+                        >
+                          {a.name}
+                        </button>
                       ))}
-                    </select>
+                    </div>
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Interactive Map Pinning */}
+            {/* GOOGLE MAPS-STYLE INTERACTIVE SEARCHABLE PIN MAP (WITH ZOOM-TO-SEE-HOSTELS) */}
             <div className="bg-slate-50 dark:bg-slate-800/80 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-700 space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <label className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase flex items-center gap-1.5">
                   <MapPin className="w-4 h-4 text-[#FD8003]" />
-                  Pin Hostel Map Location (Drag Pin or Click on Map) *
+                  Google-Style Interactive Hostel Map (Search, Zoom & Pin) *
                 </label>
-                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                  GPS: {latitude.toFixed(4)}, {longitude.toFixed(4)}
-                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 text-[10px] font-bold">
+                    🏠 {visibleNearbyCount} hostels in view (Zoom {mapZoomLevel})
+                  </span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                    {latitude.toFixed(4)}, {longitude.toFixed(4)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Google Maps-Style Live Search Bar + Controls */}
+              <div className="relative z-20 space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1 flex items-center bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-xl px-3 py-2 shadow-sm focus-within:ring-2 focus-within:ring-emerald-500">
+                    <Search className="w-4 h-4 text-emerald-600 mr-2 shrink-0" />
+                    <input
+                      type="text"
+                      value={mapSearchQuery}
+                      onChange={(e) => setMapSearchQuery(e.target.value)}
+                      placeholder="Search any area, street, landmark, or hostel in Ogbomoso (e.g. Under G, Olubere, Bovas, Adenike)..."
+                      className="w-full bg-transparent text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none font-medium"
+                    />
+                    {isSearchingMap && (
+                      <div className="w-3.5 h-3.5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin mr-1 shrink-0" />
+                    )}
+                    {mapSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMapSearchQuery('');
+                          setMapSearchResults([]);
+                        }}
+                        className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Satellite / Map Toggle */}
+                  <button
+                    type="button"
+                    onClick={() => setMapLayerMode(prev => (prev === 'streets' ? 'satellite' : 'streets'))}
+                    className={`px-3 py-2 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
+                      mapLayerMode === 'satellite'
+                        ? 'bg-slate-900 text-white border-slate-700'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-slate-100'
+                    }`}
+                    title="Switch between Street Map and Satellite View"
+                  >
+                    <Globe className="w-3.5 h-3.5 text-emerald-500" />
+                    <span className="hidden sm:inline">{mapLayerMode === 'satellite' ? 'Satellite' : 'Map'}</span>
+                  </button>
+
+                  {/* Live GPS My Location Button */}
+                  <button
+                    type="button"
+                    onClick={handleLocateMyGps}
+                    disabled={locatingGps}
+                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0 shadow-xs disabled:opacity-60"
+                    title="Pin My Current GPS Location"
+                  >
+                    <Locate className={`w-3.5 h-3.5 ${locatingGps ? 'animate-spin' : ''}`} />
+                    <span className="hidden sm:inline">My GPS</span>
+                  </button>
+
+                  {/* Expand Map Toggle */}
+                  <button
+                    type="button"
+                    onClick={() => setMapExpanded(prev => !prev)}
+                    className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 cursor-pointer shrink-0"
+                    title={mapExpanded ? 'Normal map height' : 'Expand map'}
+                  >
+                    {mapExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                  </button>
+                </div>
+
+                {/* Search Autocomplete Results Dropdown */}
+                {mapSearchResults.length > 0 && (
+                  <div className="absolute left-0 right-0 top-11 z-30 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                    {mapSearchResults.map((item, idx) => (
+                      <button
+                        key={`${item.label}-${idx}`}
+                        type="button"
+                        onClick={() => handleSelectMapSearchResult(item)}
+                        className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 dark:hover:bg-emerald-950/50 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <MapPin className={`w-4 h-4 shrink-0 ${item.source === 'HOSTEL' ? 'text-emerald-600' : item.source === 'LAUTECH' ? 'text-amber-500' : 'text-sky-500'}`} />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{item.label}</p>
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">{item.sublabel}</p>
+                          </div>
+                        </div>
+                        <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                          {item.source === 'HOSTEL' ? 'Hostel' : item.source === 'LAUTECH' ? 'Campus Zone' : 'Map Place'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Leaflet map container */}
               <div 
                 ref={mapContainerRef} 
-                className="w-full h-64 sm:h-72 rounded-xl overflow-hidden shadow-inner border border-slate-300 dark:border-slate-700 relative z-0" 
+                className={`w-full rounded-xl overflow-hidden shadow-inner border border-slate-300 dark:border-slate-700 relative z-0 transition-all ${
+                  mapExpanded ? 'h-[440px] sm:h-[520px]' : 'h-72 sm:h-80'
+                }`}
               />
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                <Info className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span>Zoom in or pan anywhere to view all hostels around that area (green pins). Click any map point or drag the orange pin to set your exact hostel location.</span>
+              </p>
 
               {/* Quick Landmark / Neighborhood Pins */}
               <div className="space-y-1.5 pt-1">
@@ -1010,7 +1586,13 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
                       <button
                         key={preset.label}
                         type="button"
-                        onClick={() => handleSelectNeighborhoodPreset(preset)}
+                        onClick={() => {
+                          handleSelectNeighborhoodPreset(preset);
+                          setClosestStandingArea(preset.label);
+                          if (mapInstanceRef.current) {
+                            mapInstanceRef.current.flyTo([preset.lat, preset.lng], 16, { duration: 0.7 });
+                          }
+                        }}
                         className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all border cursor-pointer ${
                           isSelected
                             ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
@@ -1025,7 +1607,7 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
               </div>
             </div>
 
-            {/* AUTOMATICALLY CALCULATED TRAVEL TIME BANNER (No manual typing required) */}
+            {/* AUTOMATICALLY CALCULATED TRAVEL TIME IN MINUTES */}
             <div className="p-4 sm:p-5 rounded-2xl border-2 border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-2">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div className="flex items-center gap-2.5">
@@ -1044,13 +1626,13 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
                 <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white dark:bg-slate-900 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 shadow-xs flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                  Auto-calculated ({travelEstimate.distanceKm} km to {travelEstimate.nearestGateName || selectedGate})
+                  Auto-calculated (~{travelEstimate.minutes} mins to {travelEstimate.nearestGateName || selectedGate})
                 </span>
               </div>
 
               <div className="pt-2 border-t border-emerald-200/60 dark:border-emerald-800/60 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                 <Info className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>Travel time and route distance are automatically calculated from your pinned map location. No manual number entry required.</span>
+                <span>Travel time in minutes is automatically calculated from your pinned map location.</span>
               </div>
             </div>
 

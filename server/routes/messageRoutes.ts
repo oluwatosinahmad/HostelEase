@@ -289,10 +289,11 @@ router.get('/conversations', authenticate, (req: AuthenticatedRequest, res: Resp
     let sql = '';
     const params: any[] = [];
 
+    const reqScope = String(req.query.scope || '').trim().toLowerCase();
     const userRole = (req.user.role || '').toUpperCase();
-    const isStudent = userRole === 'STUDENT';
-    const isProvider = userRole === 'PROVIDER' || userRole === 'LANDLORD' || userRole === 'AGENT';
-    const isAdmin = userRole === 'ADMIN' || userRole === 'OWNER';
+    const isStudent = reqScope === 'student' || (reqScope !== 'provider' && userRole === 'STUDENT');
+    const isProvider = reqScope === 'provider' || userRole === 'PROVIDER' || userRole === 'LANDLORD' || userRole === 'AGENT';
+    const isAdmin = reqScope === 'admin' && (userRole === 'ADMIN' || userRole === 'OWNER');
 
     if (isStudent || (!isProvider && !isAdmin)) {
       sql = `

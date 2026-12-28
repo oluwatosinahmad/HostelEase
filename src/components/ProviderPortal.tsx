@@ -75,6 +75,7 @@ import { AIAgentAssistantModal } from './AILandlordAssistantModal';
 import { formatNaira, formatDistance, getAvailabilityBadgeInfo, getPropertyTypeLabel, calculateHostelTravelTime } from '../utils/formatters';
 import { ScrollReveal } from './ScrollReveal';
 import { formatPresence } from '../utils/presence';
+import { safeStorage } from '../utils/safeStorage';
 import { ChatImageModal } from './ChatImageModal';
 import { playMessageNotificationSound } from '../utils/sound';
 
@@ -139,7 +140,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
     }
   };
 
-  // Active Tab
+  // Active Tab (Automatically resumes Hostel Creation Wizard if Agent refreshed mid-upload!)
   const [activeTab, setActiveTab] = useState<
     'dashboard' | 'listings' | 'drafts' | 'videos' | 'rooms' | 'availability' | 'bookings' | 'move_ins' | 'inspections' | 'financials' | 'messages' | 'performance' | 'profile_team' | 'wizard' | 'maintenance'
   >(() => {
@@ -151,7 +152,16 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
       if (tabParam === 'messages') return 'messages';
       if (tabParam === 'financials') return 'financials';
       if (tabParam === 'listings') return 'listings';
+      if (tabParam === 'drafts') return 'drafts';
       if (tabParam === 'maintenance') return 'maintenance';
+      if (tabParam === 'wizard') return 'wizard';
+      try {
+        const storedUser = safeStorage.getJSON<any>('hostel_ease_user', null);
+        if (storedUser?.id && safeStorage.getItem(`hostel_ease_wizard_open_${storedUser.id}`) === '1') {
+          const savedDraft = safeStorage.getJSON<any>(`hostel_ease_wizard_autosave_${storedUser.id}`, null);
+          if (savedDraft) return 'wizard';
+        }
+      } catch {}
     }
     return 'dashboard';
   });
@@ -557,16 +567,30 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
     }
   };
 
+  // Strict per-agent conversation isolation: NEVER show another agent's or user's conversations!
+  const filterOwnAgentConversations = (rawList: ConversationItem[]): ConversationItem[] => {
+    if (!user?.id) return [];
+    const myId = String(user.id).trim();
+    return (rawList || []).filter((c) => c && String(c.providerId || '').trim() === myId);
+  };
+
   const fetchConversations = async (targetId?: string) => {
+    if (!user?.id) {
+      setConversations([]);
+      return;
+    }
     try {
-      const res = await api.messages.getConversations();
-      const list = res.conversations || [];
+      const res = await api.messages.getConversations({ scope: 'provider' });
+      const list = filterOwnAgentConversations(res.conversations || []);
       setConversations(list);
       
       const toSelect = targetId || activeConversationId || (list.length > 0 ? list[0].id : null);
-      if (toSelect) {
+      if (toSelect && list.some(c => c.id === toSelect)) {
         const item = list.find(c => c.id === toSelect);
         selectAndLoadConversation(toSelect, item);
+      } else if (list.length === 0) {
+        setActiveConversationId(null);
+        setActiveDetail(null);
       }
     } catch (err) {
       console.error('Error fetching conversations:', err);
@@ -816,7 +840,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
       setConversations(prev => {
         const idx = prev.findIndex(c => c.id === conversationId);
         if (idx === -1) {
-          api.messages.getConversations().then(res => setConversations(res.conversations || []));
+          api.messages.getConversations({ scope: 'provider' }).then(res => setConversations(filterOwnAgentConversations(res.conversations || [])));
           return prev;
         }
         const updated = [...prev];
@@ -947,12 +971,74 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
   };
 
   const publishedHostels = properties.filter(p => p?.verificationStatus !== 'DRAFT');
-  const draftHostels = properties.filter(p => p?.verificationStatus === 'DRAFT');
+  const serverDraftHostels = properties.filter(p => p?.verificationStatus === 'DRAFT');
+
+  // Also surface any offline / auto-saved wizard draft directly inside "My Hostel Drafts"
+  const [offlineAutosavedDraft, setOfflineAutosavedDraft] = useState<any | null>(null);
+  const refreshOfflineAutosavedDraft = () => {
+    if (!user?.id) {
+      setOfflineAutosavedDraft(null);
+      return;
+    }
+    try {
+      const raw = safeStorage.getJSON<any>(`hostel_ease_wizard_autosave_${user.id}`, null);
+      if (raw && (raw.title?.trim() || raw.address?.trim() || raw.description?.trim() || raw.currentStep > 1)) {
+        const alreadyInServer = raw.editingPropertyId && serverDraftHostels.some(d => d.id === raw.editingPropertyId);
+        if (!alreadyInServer) {
+          setOfflineAutosavedDraft({
+            id: raw.editingPropertyId || `offline-draft-${user.id}`,
+            isOfflineAutoDraft: true,
+            title: raw.title?.trim() || 'Untitled Hostel (Auto-Saved Offline Draft)',
+            address: raw.address || raw.customLocationName || raw.closestStandingArea || 'Location in progress',
+            verificationStatus: 'DRAFT',
+            completenessScore: raw.completenessScore ?? Math.min(90, Math.max(15, (raw.currentStep || 1) * 10)),
+            coverImage: raw.mediaList?.[0]?.url || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=600&q=80',
+            rentAmount: Number(raw.rentAmount) || 0,
+            priceSummary: { rentAmount: Number(raw.rentAmount) || 0 },
+            createdAt: raw.savedAt || new Date().toISOString(),
+            savedStep: raw.currentStep || 1,
+            rawDraft: raw
+          });
+          return;
+        }
+      }
+    } catch {}
+    setOfflineAutosavedDraft(null);
+  };
+
+  useEffect(() => {
+    refreshOfflineAutosavedDraft();
+    const onDraftChanged = () => refreshOfflineAutosavedDraft();
+    window.addEventListener('hostel_ease_wizard_draft_updated', onDraftChanged);
+    return () => window.removeEventListener('hostel_ease_wizard_draft_updated', onDraftChanged);
+  }, [user?.id, properties.length, activeTab]);
+
+  // Persist active wizard open flag so a page refresh or network drop restores the exact step
+  useEffect(() => {
+    if (!user?.id) return;
+    if (activeTab === 'wizard') {
+      safeStorage.setItem(`hostel_ease_wizard_open_${user.id}`, '1');
+    } else {
+      safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+    }
+  }, [activeTab, user?.id]);
+
+  const draftHostels = offlineAutosavedDraft
+    ? [offlineAutosavedDraft, ...serverDraftHostels]
+    : serverDraftHostels;
 
   const handleConfirmDeleteHostel = async () => {
     if (!hostelToDelete) return;
     setDeletingHostel(true);
     try {
+      if ((hostelToDelete as any).isOfflineAutoDraft && user?.id) {
+        safeStorage.removeItem(`hostel_ease_wizard_autosave_${user.id}`);
+        safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+        setOfflineAutosavedDraft(null);
+        onShowToast('Offline auto-saved draft deleted', 'success');
+        setHostelToDelete(null);
+        return;
+      }
       await api.provider.deleteListing(hostelToDelete.id);
       onShowToast(hostelToDelete.verificationStatus === 'DRAFT' ? 'Hostel draft permanently deleted' : 'Hostel listing permanently deleted', 'success');
       setHostelToDelete(null);
@@ -1009,6 +1095,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
     fetchAllProviderData(selectedPropertyId);
     fetchProviderVideos();
     fetchAgentMaintenanceTickets();
+    fetchConversations();
   }, [selectedPropertyId, user?.id, user?.email]);
 
   useEffect(() => {
@@ -1040,8 +1127,8 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
       }).catch(() => {});
     } else if (activeTab === 'messages' && !loadedTabs.current.has('messages')) {
       loadedTabs.current.add('messages');
-      api.messages.getConversations().then(res => {
-        const convList = res?.conversations || [];
+      api.messages.getConversations({ scope: 'provider' }).then(res => {
+        const convList = filterOwnAgentConversations(res?.conversations || []);
         setConversations(convList);
         if (convList.length > 0 && !activeConversationId) {
           setActiveConversationId(convList[0].id);
@@ -1062,8 +1149,9 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
   // Real-time listener & cross-device polling for incoming student messages, bookings, inspections & notifications
   useEffect(() => {
     const handleNotificationUpdate = () => {
-      api.messages.getConversations().then(res => {
-        const list = res?.conversations || [];
+      if (!user?.id) return;
+      api.messages.getConversations({ scope: 'provider' }).then(res => {
+        const list = filterOwnAgentConversations(res?.conversations || []);
         setConversations(list);
         list.forEach(c => {
           if (c.unreadCount > 0 && c.lastMessageText && c.studentId !== user?.id) {
@@ -2492,13 +2580,21 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                       <div className="p-4 pt-0 border-t border-gray-100 pt-3 flex items-center gap-2">
                         <button
                           onClick={() => {
-                            setEditingProperty(draft);
+                            if ((draft as any)?.isOfflineAutoDraft) {
+                              setEditingProperty(null);
+                            } else {
+                              setEditingProperty(draft);
+                            }
                             setActiveTab('wizard');
                           }}
                           className="flex-1 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
-                          <span>Continue Editing</span>
+                          <span>
+                            {(draft as any)?.isOfflineAutoDraft && (draft as any)?.savedStep
+                              ? `Resume Step ${(draft as any).savedStep}`
+                              : 'Continue Editing'}
+                          </span>
                         </button>
 
                         <button
@@ -4416,16 +4512,25 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
           <HostelCreationWizard
             areas={areas}
             editingProperty={editingProperty}
-            onComplete={() => {
+            onComplete={(wasDraft?: boolean) => {
+              if (user?.id) {
+                safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+                safeStorage.removeItem(`hostel_ease_wizard_autosave_${user.id}`);
+              }
               setSelectedPropertyId('all');
               setEditingProperty(null);
-              setActiveTab('listings');
+              setActiveTab(wasDraft ? 'drafts' : 'listings');
               fetchAllProviderData('all');
               fetchProviderVideos();
+              refreshOfflineAutosavedDraft();
               window.dispatchEvent(new CustomEvent('hostel_ease_properties_updated'));
             }}
             onCancel={() => {
+              if (user?.id) {
+                safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+              }
               setEditingProperty(null);
+              refreshOfflineAutosavedDraft();
               setActiveTab('listings');
             }}
             onShowToast={onShowToast}

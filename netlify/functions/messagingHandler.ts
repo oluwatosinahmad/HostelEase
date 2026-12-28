@@ -137,7 +137,8 @@ async function resolveTrustedProperty(
   if (!cleanId) return null;
 
   if (override) {
-    return override(cleanId);
+    const durableMatch = await override(cleanId);
+    if (durableMatch) return durableMatch;
   }
 
   // 1. Resolve from trusted built-in database snapshot (all seeded/exported LAUTECH properties)
@@ -693,11 +694,25 @@ export async function handleMessagingRequest(
     const presenceMap = await touchPresence(store, authUser.id);
     const [users, allConvs] = await Promise.all([loadUsers(store), loadConversations(store)]);
     const usersById = new Map(users.map((u) => [u.id, u]));
+    const url = new URL(req.url);
+    const scope = (url.searchParams.get('scope') || '').trim().toLowerCase();
+    const roleUpper = String(authUser.role || '').toUpperCase();
+    const isProviderRole = roleUpper === 'PROVIDER' || roleUpper === 'AGENT' || roleUpper === 'LANDLORD';
 
     const authorizedConvs = allConvs.filter((c) => {
-      if (authUser.role === 'ADMIN') return true;
-      if (authUser.role === 'PROVIDER') return c.providerId === authUser.id;
-      return c.studentId === authUser.id;
+      // Strict per-agent isolation when called from Agent Portal (?scope=provider) or by any Agent account
+      if (scope === 'provider' || isProviderRole) {
+        return c.providerId === authUser.id;
+      }
+      if (scope === 'student' || roleUpper === 'STUDENT') {
+        return c.studentId === authUser.id;
+      }
+      // For Admin viewing their own messages, only show threads they participate in unless scope=admin
+      if (roleUpper === 'ADMIN') {
+        if (scope === 'admin') return true;
+        return c.studentId === authUser.id || c.providerId === authUser.id;
+      }
+      return c.studentId === authUser.id || c.providerId === authUser.id;
     });
 
     const enriched = await Promise.all(

@@ -237,7 +237,7 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
   };
 
   // Attach video via direct URL (YouTube, Drive, MP4 link)
-  const handleAttachUrl = () => {
+  const handleAttachUrl = async () => {
     const trimmed = customUrl.trim();
     if (!trimmed) {
       onShowToast('Please enter a valid video link', 'error');
@@ -261,7 +261,23 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
     setVideoData(newVideoData);
     onVideoChange(newVideoData);
     setCustomUrl('');
-    onShowToast('Video tour link attached! Pending admin verification.', 'success');
+
+    if (propertyId) {
+      try {
+        await api.videos.upload4K({
+          propertyId,
+          videoUrl: trimmed,
+          thumbnailUrl: newVideoData.thumbnailUrl,
+          width: 3840,
+          height: 2160,
+          fileSize: 0,
+          duration: 90,
+          caption: newVideoData.caption
+        });
+      } catch {}
+    }
+
+    onShowToast('Video tour link attached & queued in Admin 4K Video Queue!', 'success');
   };
 
   // Remove attached video

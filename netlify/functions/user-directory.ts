@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import { getStore } from '@netlify/blobs';
 import snapshotData from '../../src/data/initialDataSnapshot.json';
 import { handleMessagingRequest, TrustedPropertyInfo } from './messagingHandler';
+import { handlePropertyAndVideoRequest, resolveDurablePropertyForMessaging } from './propertyHandler';
 
 // Durable Netlify Blobs store name (strong consistency across all global edge regions)
 const BLOBS_STORE_NAME = 'hostelease-user-directory';
@@ -937,10 +938,23 @@ export async function handleUserDirectoryRequest(
         authenticateRequest,
         loadUsers,
         jsonResponse,
-        propertyResolverOverride
+        propertyResolverOverride: propertyResolverOverride || (async (propId: string) => {
+          return await resolveDurablePropertyForMessaging(store, propId);
+        })
       });
       if (msgResponse) return msgResponse;
     }
+
+    // =========================================================================
+    // 0C. DURABLE HOSTELS, DRAFTS, 4K VIDEOS & ADMIN VERIFICATION QUEUE
+    // =========================================================================
+    const propResponse = await handlePropertyAndVideoRequest(req, pathname, {
+      store,
+      authenticateRequest,
+      loadUsers,
+      jsonResponse
+    });
+    if (propResponse) return propResponse;
 
     // =========================================================================
     // 1. POST /api/auth/register — Validates Details & Sends 6-Digit Email OTP

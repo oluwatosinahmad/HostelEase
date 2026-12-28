@@ -59,6 +59,90 @@
   status = 200
   force = true
 
+[[redirects]]
+  from = "/api/provider/properties"
+  to = "/.netlify/functions/user-directory/api/provider/properties"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/provider/properties/*"
+  to = "/.netlify/functions/user-directory/api/provider/properties/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/provider/dashboard"
+  to = "/.netlify/functions/user-directory/api/provider/dashboard"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/provider/videos"
+  to = "/.netlify/functions/user-directory/api/provider/videos"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/provider/videos/*"
+  to = "/.netlify/functions/user-directory/api/provider/videos/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/videos/*"
+  to = "/.netlify/functions/user-directory/api/videos/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/properties"
+  to = "/.netlify/functions/user-directory/api/properties"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/properties/*"
+  to = "/.netlify/functions/user-directory/api/properties/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/upload/*"
+  to = "/.netlify/functions/user-directory/api/upload/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/uploads/*"
+  to = "/.netlify/functions/user-directory/api/uploads/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/hostels"
+  to = "/.netlify/functions/user-directory/api/admin/hostels"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/verification/*"
+  to = "/.netlify/functions/user-directory/api/admin/verification/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/videos"
+  to = "/.netlify/functions/user-directory/api/admin/videos"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/videos/*"
+  to = "/.netlify/functions/user-directory/api/admin/videos/:splat"
+  status = 200
+  force = true
+
 # Proxy all remaining /api/* requests to the production cloud engine
 [[redirects]]
   from = "/api/*"
