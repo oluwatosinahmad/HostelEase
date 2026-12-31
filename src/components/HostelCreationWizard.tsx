@@ -192,6 +192,8 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const createdObjectUrlsRef = useRef<string[]>([]);
   const createdAtRef = useRef<string>(editingDraft?.createdAt || new Date().toISOString());
+  const serverPropertyIdRef = useRef<string | null>(editingDraft?.serverPropertyId || editingProperty?.id || initialData?.id || null);
+  const lastSyncedFingerprintRef = useRef<string | null>(null);
 
   // Clean up object URLs on unmount
   useEffect(() => {
@@ -790,7 +792,7 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
     return {
       draftId,
-      serverPropertyId,
+      serverPropertyId: serverPropertyIdRef.current || serverPropertyId,
       syncStatus: overrideStatus || (typeof navigator !== 'undefined' && !navigator.onLine ? 'LOCAL_ONLY' : syncStatus),
       hasUserEdits: hasModifiedFields,
       currentStep,
@@ -915,6 +917,28 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
     };
   }, [agentId, editingDraft?.draftId]);
 
+  const getSnapshotFingerprint = (s: Omit<StoredHostelDraft, 'storageKey' | 'agentId'>): string => {
+    return JSON.stringify({
+      title: s.title,
+      propertyType: s.propertyType,
+      description: s.description,
+      genderPreference: s.genderPreference,
+      areaId: s.areaId,
+      isCustomArea: s.isCustomArea,
+      customLocationName: s.customLocationName,
+      closestStandingArea: s.closestStandingArea,
+      address: s.address,
+      nearbyLandmark: s.nearbyLandmark,
+      latitude: s.latitude,
+      longitude: s.longitude,
+      roomsList: s.roomsList,
+      amenityKeys: s.amenityKeys,
+      pricing: s.pricing,
+      mediaItems: (s.mediaItems || []).map(m => ({ id: m.id, url: m.url, uploadStatus: m.uploadStatus, caption: m.caption, isCover: m.isCover })),
+      fourKVideo: s.fourKVideo ? { videoUrl: s.fourKVideo.videoUrl, uploadStatus: s.fourKVideo.uploadStatus, caption: s.fourKVideo.caption } : null
+    });
+  };
+
   // Trigger a safe background sync to the server (uploading pending media first, idempotently via clientDraftId)
   const triggerServerDraftSync = async (silent: boolean = true): Promise<boolean> => {
     if (!agentId || isSyncingDraft) return false;
@@ -935,6 +959,7 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
       const res = await syncLocalDraftToServer(agentId, savedLocal);
       if (res.draft.serverPropertyId) {
+        serverPropertyIdRef.current = res.draft.serverPropertyId;
         setServerPropertyId(res.draft.serverPropertyId);
       }
       // Update any media items that finished uploading to confirmed server URLs
@@ -953,6 +978,9 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         }
       }
 
+      if (res.synced) {
+        lastSyncedFingerprintRef.current = getSnapshotFingerprint(res.draft);
+      }
       setSyncStatus(res.synced ? 'SYNCED' : (navigator.onLine ? 'PENDING_SYNC' : 'LOCAL_ONLY'));
       setLastAutoSavedAt(res.draft.updatedAt || new Date().toISOString());
       setHasSavedDraftOnce(true);
@@ -983,9 +1011,17 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
     const timer = setTimeout(async () => {
       try {
-        const snapshot = buildCurrentDraftSnapshot(
-          typeof navigator !== 'undefined' && !navigator.onLine ? 'LOCAL_ONLY' : 'PENDING_SYNC'
-        );
+        const preliminary = buildCurrentDraftSnapshot();
+        const fp = getSnapshotFingerprint(preliminary);
+        const alreadySynced = Boolean(lastSyncedFingerprintRef.current && lastSyncedFingerprintRef.current === fp);
+        const desiredStatus: DraftSyncStatus =
+          typeof navigator !== 'undefined' && !navigator.onLine
+            ? 'LOCAL_ONLY'
+            : alreadySynced
+            ? 'SYNCED'
+            : 'PENDING_SYNC';
+
+        const snapshot = buildCurrentDraftSnapshot(desiredStatus);
 
         if (!snapshot.hasUserEdits || !hasGenuineDraftContent(snapshot)) {
           // Form has no genuine user edits — never create a draft and never set reopen flag!
@@ -1010,7 +1046,6 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
   }, [
     agentId,
     draftId,
-    serverPropertyId,
     currentStep,
     title,
     propertyType,
@@ -1088,13 +1123,15 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
     };
   }, [agentId, draftId, serverPropertyId, currentStep, title, description, address, customLocationName, closestStandingArea, nearbyLandmark, rentAmount, mediaList, fourKVideo]);
 
-  const handleDiscardAutosave = async () => {
+    const handleDiscardAutosave = async () => {
     if (agentId) {
       await deleteAgentDraft(agentId, draftId);
       safeStorage.removeItem(`hostel_ease_wizard_open_${agentId}`);
     }
     const freshId = createDraftId();
     setDraftId(freshId);
+    serverPropertyIdRef.current = null;
+    lastSyncedFingerprintRef.current = null;
     setServerPropertyId(null);
     setRestoredFromDraftBanner(false);
     setHasSavedDraftOnce(false);
