@@ -473,9 +473,9 @@ router.get(
       FROM properties p
       LEFT JOIN areas a ON a.id = p.area_id
       LEFT JOIN prices pr ON pr.property_id = p.id
-      WHERE p.provider_id = ? OR p.provider_id IN (SELECT id FROM users WHERE email = (SELECT email FROM users WHERE id = ?))
+      WHERE p.provider_id = ?
       ORDER BY p.created_at DESC
-    `).all(providerId, providerId) as any[];
+    `).all(providerId) as any[];
 
     res.json({
       properties: properties.map(p => ({
@@ -575,20 +575,70 @@ router.post(
       mediaItems,
       rules,
       isDraft,
+      submitForReview,
+      clientDraftId,
       roomsList
     } = req.body;
 
-    if (!title || typeof title !== 'string' || !title.trim()) {
+    const effectiveIsDraft = Boolean(isDraft) && !Boolean(submitForReview);
+    const cleanTitleInput = typeof title === 'string' ? title.trim() : '';
+    const hasMeaningfulDraftData =
+      cleanTitleInput.length > 0 ||
+      (typeof description === 'string' && description.trim().length > 0) ||
+      (typeof address === 'string' && address.trim().length > 0) ||
+      (typeof req.body.customLocationName === 'string' && req.body.customLocationName.trim().length > 0) ||
+      (typeof req.body.closestStandingArea === 'string' && req.body.closestStandingArea.trim().length > 0);
+
+    if (!effectiveIsDraft && !cleanTitleInput) {
       return res.status(400).json({ error: 'Hostel name is required' });
+    }
+    if (effectiveIsDraft && !hasMeaningfulDraftData) {
+      return res.status(400).json({ error: 'Cannot save an empty draft without listing details' });
+    }
+
+    const effectiveTitle = cleanTitleInput || 'Untitled Hostel Draft';
+
+    // Ensure client_draft_id column exists safely without modifying existing data
+    try {
+      db.prepare('ALTER TABLE properties ADD COLUMN client_draft_id TEXT').run();
+    } catch {}
+
+    // Idempotent upsert by clientDraftId strictly scoped to authenticated providerId
+    if (typeof clientDraftId === 'string' && clientDraftId.trim()) {
+      const existingDraft = db.prepare(
+        'SELECT id, slug FROM properties WHERE provider_id = ? AND client_draft_id = ?'
+      ).get(providerId, clientDraftId.trim()) as any;
+      if (existingDraft) {
+        const nextStatus = effectiveIsDraft ? 'DRAFT' : 'PENDING_REVIEW';
+        db.prepare(`
+          UPDATE properties
+          SET title = ?, description = COALESCE(?, description), address = COALESCE(?, address),
+              verification_status = ?, updated_at = datetime('now')
+          WHERE id = ? AND provider_id = ?
+        `).run(
+          effectiveTitle,
+          typeof description === 'string' ? description.trim() : null,
+          typeof address === 'string' ? address.trim() : null,
+          nextStatus,
+          existingDraft.id,
+          providerId
+        );
+        return res.status(200).json({
+          message: effectiveIsDraft ? 'Listing draft saved successfully' : 'Hostel added and submitted for review',
+          propertyId: existingDraft.id,
+          slug: existingDraft.slug
+        });
+      }
     }
 
     // Duplicate Protection Check (Strict 409 Conflict)
-    const cleanTitle = title.trim().toLowerCase();
+    const cleanTitle = effectiveTitle.toLowerCase();
     const cleanAddress = (address || '').trim().toLowerCase();
-    if (cleanTitle && cleanAddress) {
+    if (!effectiveIsDraft && cleanTitle && cleanAddress) {
       const existingDuplicate = db.prepare(`
         SELECT id, title, address FROM properties 
         WHERE provider_id = ? 
+        AND verification_status != 'DRAFT'
         AND LOWER(TRIM(title)) = ? 
         AND LOWER(TRIM(address)) = ?
       `).get(providerId, cleanTitle, cleanAddress) as any;
@@ -650,11 +700,11 @@ router.post(
     }
 
     const propId = `prop-${Date.now()}-${crypto.randomUUID().substring(0, 5)}`;
-    const baseSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+    const baseSlug = effectiveTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
     const slug = `${baseSlug}-${crypto.randomUUID().substring(0, 6)}`;
     const uniRow = db.prepare('SELECT id FROM universities LIMIT 1').get() as any;
     const universityId = uniRow?.id || 'uni-lautech-ogbomoso';
-    const status = isDraft ? 'DRAFT' : 'PENDING_REVIEW';
+    const status = effectiveIsDraft ? 'DRAFT' : 'PENDING_REVIEW';
     const normalizedPropertyType = normalizePropertyType(propertyType);
     const normalizedGenderPreference = normalizeGenderPreference(genderPreference);
 
@@ -685,17 +735,17 @@ router.post(
             id, provider_id, university_id, area_id, title, slug, description, address,
             nearby_landmark, latitude, longitude, distance_from_campus_km, property_type,
             gender_preference, total_rooms, verification_status, availability_status,
-            rules_json, is_demo, completeness_score
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, 0, 0)
+            rules_json, is_demo, completeness_score, client_draft_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, 0, 0, ?)
         `).run(
           propId,
           providerId,
           universityId,
           resolvedAreaId,
-          title.trim(),
+          effectiveTitle,
           slug,
-          description ? description.trim() : 'Draft accommodation listing',
-          address ? address.trim() : 'LAUTECH off-campus',
+          description ? description.trim() : (effectiveIsDraft ? '' : 'Student accommodation listing'),
+          address ? address.trim() : (effectiveIsDraft ? '' : 'LAUTECH off-campus'),
           nearbyLandmark ? nearbyLandmark.trim() : null,
           parseFloat(latitude) || 8.1438,
           parseFloat(longitude) || 4.2638,
@@ -704,7 +754,8 @@ router.post(
           normalizedGenderPreference,
           parseInt(totalRooms, 10) || 1,
           status,
-          rules ? JSON.stringify(rules) : '[]'
+          rules ? JSON.stringify(rules) : '[]',
+          typeof clientDraftId === 'string' && clientDraftId.trim() ? clientDraftId.trim() : null
         );
 
       // 2. Insert Pricing

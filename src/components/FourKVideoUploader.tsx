@@ -31,12 +31,21 @@ export interface FourKVideoData {
   status?: 'PENDING' | 'VERIFIED' | 'REJECTED' | 'PENDING_AUDIT';
   rejectionReason?: string;
   uploadedAt?: string;
+  uploadStatus?: 'UPLOADED' | 'PRESERVED_LOCAL' | 'UPLOADING' | 'UNRECOVERABLE';
+  localMediaId?: string;
+  mimeType?: string;
+  originalName?: string;
+  warning?: string;
 }
 
 export interface FourKVideoUploaderProps {
   initialVideo?: FourKVideoData | null;
   onVideoChange: (video: FourKVideoData | null) => void;
   onShowToast: (message: string, type?: 'success' | 'info' | 'error') => void;
+  onPreserveOfflineVideo?: (
+    file: File,
+    meta: { width: number; height: number; duration: number; thumbnailUrl?: string; caption?: string }
+  ) => Promise<FourKVideoData>;
   propertyId?: string;
   propertyName?: string;
 }
@@ -61,6 +70,7 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
   initialVideo,
   onVideoChange,
   onShowToast,
+  onPreserveOfflineVideo,
   propertyId,
   propertyName
 }) => {
@@ -161,10 +171,44 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
     };
   };
 
-  // Perform upload
+  // Perform upload (with honest offline local preservation if disconnected)
   const handleUploadVideo = async () => {
     if (!selectedFile) {
       onShowToast('Please select a 4K video file first.', 'error');
+      return;
+    }
+
+    const w = videoDimensions?.width || 3840;
+    const h = videoDimensions?.height || 2160;
+    const dur = Math.round(videoDimensions?.duration || 0);
+
+    // If offline right now, preserve locally in IndexedDB instead of claiming upload succeeded
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (onPreserveOfflineVideo) {
+        setIsUploading(true);
+        try {
+          const preserved = await onPreserveOfflineVideo(selectedFile, {
+            width: w,
+            height: h,
+            duration: dur,
+            thumbnailUrl: previewThumbnail || undefined,
+            caption: caption.trim() || undefined
+          });
+          setVideoData(preserved);
+          onVideoChange(preserved);
+          setSelectedFile(null);
+          if (preserved.uploadStatus === 'PRESERVED_LOCAL') {
+            onShowToast('You are offline. Video saved on this device and will upload automatically when online.', 'info');
+          } else {
+            onShowToast(preserved.warning || 'Video could not be stored offline — please re-select it once online.', 'error');
+          }
+        } finally {
+          setIsUploading(false);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        }
+        return;
+      }
+      onShowToast('You are offline. Please reconnect to upload your 4K video.', 'error');
       return;
     }
 
@@ -184,8 +228,6 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
 
       setUploadProgress(100);
 
-      const w = videoDimensions?.width || 3840;
-      const h = videoDimensions?.height || 2160;
       const is4K = checkIs4KResolution(w, h);
       const resolutionStr = `${w}×${h} (${is4K ? '4K UHD' : 'Standard HD'})`;
 
@@ -197,9 +239,10 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
         height: h,
         resolution: resolutionStr,
         fileSize: selectedFile.size,
-        duration: Math.round(videoDimensions?.duration || 0),
+        duration: dur,
         caption: caption.trim() || undefined,
         status: 'PENDING',
+        uploadStatus: 'UPLOADED',
         uploadedAt: new Date().toISOString()
       };
 
@@ -216,7 +259,7 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
             width: w,
             height: h,
             fileSize: selectedFile.size,
-            duration: Math.round(videoDimensions?.duration || 0),
+            duration: dur,
             caption: caption.trim() || undefined
           });
         } catch (apiErr) {
@@ -225,9 +268,30 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
       }
 
       setSelectedFile(null);
-      onShowToast('4K video tour attached successfully! Ready for admin verification.', 'success');
+      onShowToast('4K video tour uploaded successfully! Ready for admin verification.', 'success');
     } catch (err: any) {
       console.error('Error uploading 4K video:', err);
+      // Preserve locally in IndexedDB if network failed during upload
+      if (onPreserveOfflineVideo && selectedFile) {
+        try {
+          const preserved = await onPreserveOfflineVideo(selectedFile, {
+            width: w,
+            height: h,
+            duration: dur,
+            thumbnailUrl: previewThumbnail || undefined,
+            caption: caption.trim() || undefined
+          });
+          setVideoData(preserved);
+          onVideoChange(preserved);
+          setSelectedFile(null);
+          if (preserved.uploadStatus === 'PRESERVED_LOCAL') {
+            onShowToast('Upload interrupted — video is saved on this device and waiting to upload once reconnected.', 'info');
+          } else {
+            onShowToast(preserved.warning || err.message || 'Video upload failed and could not be stored locally.', 'error');
+          }
+          return;
+        } catch {}
+      }
       onShowToast(err.message || 'Failed to complete 4K video upload', 'error');
     } finally {
       setIsUploading(false);
@@ -355,9 +419,21 @@ export const FourKVideoUploader: React.FC<FourKVideoUploaderProps> = ({
         </div>
       </div>
 
-      {/* Active Video Preview Player (when video is already attached) */}
-      {videoData && videoData.videoUrl ? (
+      {/* Active Video Preview Player (when video is attached or preserved locally) */}
+      {videoData && (videoData.videoUrl || videoData.uploadStatus === 'PRESERVED_LOCAL' || videoData.uploadStatus === 'UNRECOVERABLE') ? (
         <div className="bg-white dark:bg-slate-800/90 rounded-2xl border border-slate-200 dark:border-slate-700 p-5 shadow-lg space-y-4">
+          {videoData.uploadStatus === 'PRESERVED_LOCAL' && (
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+              <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+              <span><strong>Saved on this device (not uploaded yet):</strong> This video will upload automatically once your internet connection is restored.</span>
+            </div>
+          )}
+          {videoData.uploadStatus === 'UNRECOVERABLE' && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-200 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span><strong>Action needed:</strong> {videoData.warning || 'Browser storage could not keep this local video file. Please remove and re-select it when online.'}</span>
+            </div>
+          )}
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 rounded-xl bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-400 flex items-center justify-center font-bold">

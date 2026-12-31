@@ -201,7 +201,9 @@ export const safeStorage = {
       'hostel_ease_current_conversation',
       'hostel_ease_target_conversation_id',
       'hostel_ease_utility_radar_data',
-      'hostel_ease_user_utility_votes'
+      'hostel_ease_user_utility_votes',
+      'hostel_ease_properties',
+      'hostel_ease_wizard_autosave_guest'
     ];
 
     // 1. Remove explicit known user keys
@@ -220,7 +222,9 @@ export const safeStorage = {
             k.startsWith('hostel_ease_msgs_') ||
             k.startsWith('hostel_ease_preferences_') ||
             k.startsWith('hostelease_movein_chk_') ||
-            k.startsWith('hostel_ease_user_')
+            k.startsWith('hostel_ease_user_') ||
+            k.startsWith('hostel_ease_wizard_open_') ||
+            k === 'hostel_ease_wizard_autosave_guest'
           )) {
             dynamicKeysToRemove.push(k);
           }
@@ -242,7 +246,9 @@ export const safeStorage = {
         k.startsWith('hostel_ease_msgs_') ||
         k.startsWith('hostel_ease_preferences_') ||
         k.startsWith('hostelease_movein_chk_') ||
-        k.startsWith('hostel_ease_user_')
+        k.startsWith('hostel_ease_user_') ||
+        k.startsWith('hostel_ease_wizard_open_') ||
+        k === 'hostel_ease_wizard_autosave_guest'
       ) {
         memoryFallback.delete(k);
       }

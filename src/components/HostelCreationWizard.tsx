@@ -39,7 +39,10 @@ import {
   WifiOff,
   Globe,
   Maximize2,
-  Minimize2
+  Minimize2,
+  Cloud,
+  CloudOff,
+  RefreshCw
 } from 'lucide-react';
 import { Area, MediaCategory, PropertyType, GenderPreference, Property } from '../types/hostelEase';
 import { api } from '../services/api';
@@ -49,7 +52,22 @@ import { safeStorage } from '../utils/safeStorage';
 import { formatNaira, formatDistance, calculateHostelTravelTime, formatTravelTime, formatTravelClarification } from '../utils/formatters';
 import { findClosestCampusGate, LAUTECH_CAMPUS_GATES } from '../utils/distance';
 import { compressImageFile } from '../utils/mediaOptimizer';
-import { FourKVideoUploader, FourKVideoData } from './FourKVideoUploader';
+import { FourKVideoUploader, FourKVideoData, checkIs4KResolution } from './FourKVideoUploader';
+import {
+  StoredHostelDraft,
+  DraftSyncStatus,
+  DraftMediaUploadStatus,
+  createDraftId,
+  hasGenuineDraftContent,
+  isDefaultPlaceholderPhoto,
+  getDraftSyncMessage,
+  saveAgentDraft,
+  deleteAgentDraft,
+  saveLocalDraftMedia,
+  listLocalDraftMedia,
+  deleteLocalDraftMedia
+} from '../utils/draftStorage';
+import { syncLocalDraftToServer, uploadPendingDraftMedia } from '../utils/draftSync';
 
 export const LAUTECH_AREAS_COORDS: Record<string, { lat: number; lng: number; name: string }> = {
   'area-under-g': { lat: 8.1485, lng: 4.2625, name: 'Under G' },
@@ -103,6 +121,7 @@ interface HostelCreationWizardProps {
   onShowToast: (message: string, type?: 'success' | 'info' | 'error') => void;
   initialData?: any;
   editingProperty?: any;
+  editingDraft?: StoredHostelDraft | null;
 }
 
 interface MediaUploadItem {
@@ -114,6 +133,12 @@ interface MediaUploadItem {
   category: MediaCategory;
   caption: string;
   isCover: boolean;
+  uploadStatus: DraftMediaUploadStatus;
+  localMediaId?: string;
+  fileSize?: number;
+  mimeType?: string;
+  isDefaultPlaceholder?: boolean;
+  warning?: string;
 }
 
 interface RoomConfig {
@@ -132,43 +157,60 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
   onCancel,
   onShowToast,
   initialData,
-  editingProperty
+  editingProperty,
+  editingDraft
 }) => {
   const { user } = useAuth();
-  const autosaveKey = user?.id ? `hostel_ease_wizard_autosave_${user.id}` : 'hostel_ease_wizard_autosave_guest';
+  const agentId = user?.id || null;
 
-  // Restore auto-saved offline/refresh draft if no explicit editingProperty was passed
-  const restoredAutosave = useMemo(() => {
-    if (editingProperty || initialData) return null;
-    try {
-      const saved = safeStorage.getJSON<any>(autosaveKey, null);
-      if (saved && typeof saved === 'object' && (saved.title || saved.address || saved.description || saved.currentStep > 1)) {
-        return saved;
-      }
-    } catch {}
-    return null;
-  }, [autosaveKey, editingProperty, initialData]);
+  // Unique stable draft identifier per unfinished listing (never duplicated across refreshes/reconnects)
+  const [draftId, setDraftId] = useState<string>(() =>
+    editingDraft?.draftId || (editingProperty as any)?.clientDraftId || createDraftId()
+  );
+  const [serverPropertyId, setServerPropertyId] = useState<string | null>(() =>
+    editingDraft?.serverPropertyId || editingProperty?.id || initialData?.id || null
+  );
 
-  const init = editingProperty || initialData || restoredAutosave;
+  const init = editingDraft || editingProperty || initialData || null;
+  const isResumingExistingDraft = Boolean(editingDraft);
 
   const [currentStep, setCurrentStep] = useState<number>(() => {
-    const savedStep = Number(restoredAutosave?.currentStep || 1);
+    const savedStep = Number(editingDraft?.currentStep || 1);
     return savedStep >= 1 && savedStep <= 9 ? savedStep : 1;
   });
-  const [restoredFromDraftBanner, setRestoredFromDraftBanner] = useState<boolean>(Boolean(restoredAutosave));
+  const [restoredFromDraftBanner, setRestoredFromDraftBanner] = useState<boolean>(isResumingExistingDraft);
   const [isOnline, setIsOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
-  const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(restoredAutosave?.savedAt || null);
+  const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(editingDraft?.savedAt || editingDraft?.updatedAt || null);
+  const [syncStatus, setSyncStatus] = useState<DraftSyncStatus>(() => {
+    if (editingDraft?.syncStatus) return editingDraft.syncStatus;
+    if (editingProperty?.verificationStatus === 'DRAFT') return 'SYNCED';
+    return typeof navigator !== 'undefined' && navigator.onLine ? 'PENDING_SYNC' : 'LOCAL_ONLY';
+  });
+  const [isSyncingDraft, setIsSyncingDraft] = useState<boolean>(false);
+  const [hasSavedDraftOnce, setHasSavedDraftOnce] = useState<boolean>(isResumingExistingDraft || editingProperty?.verificationStatus === 'DRAFT');
+  const [mediaRecoveryWarning, setMediaRecoveryWarning] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const createdObjectUrlsRef = useRef<string[]>([]);
+  const createdAtRef = useRef<string>(editingDraft?.createdAt || new Date().toISOString());
+
+  // Clean up object URLs on unmount
+  useEffect(() => {
+    return () => {
+      createdObjectUrlsRef.current.forEach((u) => {
+        try { URL.revokeObjectURL(u); } catch {}
+      });
+      createdObjectUrlsRef.current = [];
+    };
+  }, []);
 
   // Track real online/offline network transitions
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
-      onShowToast('Internet connection restored! You can continue and submit your hostel now.', 'success');
     };
     const onOffline = () => {
       setIsOnline(false);
-      onShowToast('No internet connection — your progress is safely auto-saved as a Draft.', 'info');
+      setSyncStatus('LOCAL_ONLY');
     };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -604,16 +646,27 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         return !isVid;
       });
       if (imagesOnly.length > 0) {
-        return imagesOnly.map((m: any, idx: number) => ({
-          id: m.id || `img-${idx}-${Date.now()}`,
-          url: m.url,
-          filename: m.filename || 'photo.jpg',
-          originalName: m.originalName || m.caption || 'Hostel Photo',
-          mediaType: 'IMAGE',
-          category: (m.category === 'VIDEO_WALKTHROUGH' ? 'EXTERIOR' : m.category) || 'EXTERIOR',
-          caption: m.caption || '',
-          isCover: Boolean(m.isCover || idx === 0)
-        }));
+        return imagesOnly.map((m: any, idx: number) => {
+          const isPlaceholder = isDefaultPlaceholderPhoto(m);
+          const status: DraftMediaUploadStatus =
+            m.uploadStatus || (m.localMediaId ? 'PRESERVED_LOCAL' : (m.url ? 'UPLOADED' : 'UNRECOVERABLE'));
+          return {
+            id: m.id || `img-${idx}-${Date.now()}`,
+            url: m.url || '',
+            filename: m.filename || 'photo.jpg',
+            originalName: m.originalName || m.caption || 'Hostel Photo',
+            mediaType: 'IMAGE',
+            category: (m.category === 'VIDEO_WALKTHROUGH' ? 'EXTERIOR' : m.category) || 'EXTERIOR',
+            caption: m.caption || '',
+            isCover: Boolean(m.isCover || idx === 0),
+            uploadStatus: status,
+            localMediaId: m.localMediaId,
+            fileSize: m.fileSize,
+            mimeType: m.mimeType,
+            isDefaultPlaceholder: isPlaceholder,
+            warning: m.warning
+          };
+        });
       }
     }
     return [
@@ -625,7 +678,9 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         mediaType: 'IMAGE',
         category: 'EXTERIOR',
         caption: 'Front Elevation & Gate',
-        isCover: true
+        isCover: true,
+        uploadStatus: 'UPLOADED',
+        isDefaultPlaceholder: true
       },
       {
         id: 'default-bed',
@@ -635,7 +690,9 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         mediaType: 'IMAGE',
         category: 'BEDROOM',
         caption: 'Bedroom with Tiled Floor',
-        isCover: false
+        isCover: false,
+        uploadStatus: 'UPLOADED',
+        isDefaultPlaceholder: true
       }
     ];
   });
@@ -680,64 +737,280 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
   const [isUploading, setIsUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  // Real-time Auto-Save Draft to persistent storage (survives page refresh & sudden network loss!)
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      try {
-        const hasAnyContent =
-          title.trim().length > 0 ||
-          description.trim().length > 0 ||
-          address.trim().length > 0 ||
-          customLocationName.trim().length > 0 ||
-          closestStandingArea.trim().length > 0 ||
-          currentStep > 1;
-        if (!hasAnyContent) return;
+  // Capture initial untouched baseline so default values / opening form / clicking Next never create a draft
+  const initialBaselineRef = useRef({
+    title: init?.title || '',
+    propertyType: init?.propertyType || 'SELF_CONTAIN',
+    description: init?.description || '',
+    genderPreference: init?.genderPreference || 'ANY',
+    customLocationName: init?.customLocationName || '',
+    closestStandingArea: init?.closestStandingArea || init?.area?.name || init?.areaName || '',
+    address: init?.address || '',
+    nearbyLandmark: init?.nearbyLandmark || '',
+    rentAmount: init?.pricing?.rentAmount?.toString() || initialData?.pricing?.rentAmount?.toString() || '180000',
+    serviceCharge: init?.pricing?.serviceCharge?.toString() || initialData?.pricing?.serviceCharge?.toString() || '15000',
+    agencyFee: init?.pricing?.agencyFee?.toString() || initialData?.pricing?.agencyFee?.toString() || '15000',
+    cautionFee: init?.pricing?.cautionFee?.toString() || initialData?.pricing?.cautionFee?.toString() || '10000',
+    otherCharges: init?.pricing?.otherMandatoryCharges?.toString() || initialData?.pricing?.otherMandatoryCharges?.toString() || '5000',
+    pricingNotes: init?.pricing?.notes || initialData?.pricing?.notes || '',
+    roomsJson: JSON.stringify(init?.roomsList || init?.rooms || initialData?.roomsList || [
+      { name: 'Standard Self-Contain', type: 'SELF_CONTAIN', maxOccupants: 1, total: 10, available: 10, isEnsuite: true, isFurnished: false }
+    ]),
+    amenitiesJson: JSON.stringify(init?.amenityKeys || initialData?.amenityKeys || ['toilet', 'electricity', 'water', 'security', 'kitchen']),
+    latitude: init?.latitude && !isNaN(parseFloat(init.latitude)) ? parseFloat(init.latitude) : 8.1485,
+    longitude: init?.longitude && !isNaN(parseFloat(init.longitude)) ? parseFloat(init.longitude) : 4.2625
+  });
 
-        const nowIso = new Date().toISOString();
-        const draftSnapshot = {
-          editingPropertyId: editingProperty?.id || initialData?.id || null,
-          currentStep,
-          title,
-          propertyType,
-          description,
-          genderPreference,
-          areaId,
-          isCustomArea,
-          customLocationName,
-          closestStandingArea,
-          address,
-          nearbyLandmark,
-          distanceFromCampusKm: travelEstimate.distanceKm,
-          walkingMinutes: travelEstimate.minutes,
-          selectedGate: travelEstimate.nearestGateName || selectedGate,
-          latitude,
-          longitude,
-          roomsList,
-          amenityKeys,
-          pricing: {
-            rentAmount,
-            serviceCharge,
-            agencyFee,
-            cautionFee,
-            otherMandatoryCharges: otherCharges,
-            notes: pricingNotes
-          },
-          rentAmount,
-          mediaItems: mediaList.filter((m) => !String(m.url || '').startsWith('blob:')).slice(0, 10),
-          mediaList: mediaList.filter((m) => !String(m.url || '').startsWith('blob:')).slice(0, 10),
-          fourKVideo: fourKVideo && !String(fourKVideo.videoUrl || '').startsWith('blob:') ? fourKVideo : null,
-          completenessScore: completeness.score,
-          savedAt: nowIso
-        };
-        safeStorage.setJSON(autosaveKey, draftSnapshot);
-        setLastAutoSavedAt(nowIso);
-        window.dispatchEvent(new CustomEvent('hostel_ease_wizard_draft_updated'));
+  // Helper to build a normalized StoredHostelDraft snapshot
+  const buildCurrentDraftSnapshot = (overrideStatus?: DraftSyncStatus): Omit<StoredHostelDraft, 'storageKey' | 'agentId'> => {
+    const nowIso = new Date().toISOString();
+    const b = initialBaselineRef.current;
+    const hasModifiedFields =
+      isResumingExistingDraft ||
+      title !== b.title ||
+      description !== b.description ||
+      address !== b.address ||
+      customLocationName !== b.customLocationName ||
+      closestStandingArea !== b.closestStandingArea ||
+      nearbyLandmark !== b.nearbyLandmark ||
+      pricingNotes !== b.pricingNotes ||
+      propertyType !== b.propertyType ||
+      genderPreference !== b.genderPreference ||
+      rentAmount !== b.rentAmount ||
+      serviceCharge !== b.serviceCharge ||
+      agencyFee !== b.agencyFee ||
+      cautionFee !== b.cautionFee ||
+      otherCharges !== b.otherCharges ||
+      JSON.stringify(roomsList) !== b.roomsJson ||
+      JSON.stringify(amenityKeys) !== b.amenitiesJson ||
+      Math.abs(latitude - b.latitude) > 0.0005 ||
+      Math.abs(longitude - b.longitude) > 0.0005 ||
+      mediaList.some((m) => !isDefaultPlaceholderPhoto(m)) ||
+      Boolean(fourKVideo);
+
+    return {
+      draftId,
+      serverPropertyId,
+      syncStatus: overrideStatus || (typeof navigator !== 'undefined' && !navigator.onLine ? 'LOCAL_ONLY' : syncStatus),
+      hasUserEdits: hasModifiedFields,
+      currentStep,
+      title,
+      propertyType,
+      description,
+      genderPreference,
+      areaId,
+      isCustomArea,
+      customLocationName,
+      closestStandingArea,
+      address,
+      nearbyLandmark,
+      distanceFromCampusKm: travelEstimate.distanceKm,
+      walkingMinutes: travelEstimate.minutes,
+      selectedGate: travelEstimate.nearestGateName || selectedGate,
+      latitude,
+      longitude,
+      roomsList,
+      amenityKeys,
+      pricing: {
+        rentAmount,
+        serviceCharge,
+        agencyFee,
+        cautionFee,
+        otherMandatoryCharges: otherCharges,
+        notes: pricingNotes
+      },
+      rentAmount,
+      mediaItems: mediaList.map((m) => ({
+        id: m.id,
+        url: m.url,
+        filename: m.filename,
+        originalName: m.originalName,
+        mediaType: m.mediaType,
+        category: m.category,
+        caption: m.caption,
+        isCover: m.isCover,
+        uploadStatus: m.uploadStatus || 'UPLOADED',
+        localMediaId: m.localMediaId,
+        fileSize: m.fileSize,
+        mimeType: m.mimeType,
+        isDefaultPlaceholder: m.isDefaultPlaceholder,
+        warning: m.warning
+      })),
+      fourKVideo: fourKVideo ? { ...fourKVideo } : null,
+      completenessScore: completeness.score,
+      createdAt: createdAtRef.current,
+      updatedAt: nowIso,
+      savedAt: nowIso
+    };
+  };
+
+  // Rehydrate preserved IndexedDB local photos & video blobs when reopening a saved draft
+  useEffect(() => {
+    if (!agentId || !editingDraft) return;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const blobs = await listLocalDraftMedia(agentId, editingDraft.draftId);
+        if (cancelled) return;
+        const blobById = new Map(blobs.map((b) => [b.mediaId, b]));
+        const unrecoverableNames: string[] = [];
+
+        setMediaList((prev) =>
+          prev.map((m) => {
+            if (m.uploadStatus !== 'PRESERVED_LOCAL' && !m.localMediaId) return m;
+            if (m.uploadStatus === 'UPLOADED' && m.url && !m.url.startsWith('blob:')) return m;
+            const rec = m.localMediaId ? blobById.get(m.localMediaId) : undefined;
+            if (rec && rec.blob) {
+              const objUrl = URL.createObjectURL(rec.blob);
+              createdObjectUrlsRef.current.push(objUrl);
+              return { ...m, url: objUrl, uploadStatus: 'PRESERVED_LOCAL', warning: undefined };
+            }
+            unrecoverableNames.push(m.originalName || m.filename || 'Photo');
+            return {
+              ...m,
+              url: '',
+              uploadStatus: 'UNRECOVERABLE',
+              warning: 'Browser could not keep this local photo file. Please re-select it before submitting.'
+            };
+          })
+        );
+
+        setFourKVideo((prev) => {
+          if (!prev || (prev.uploadStatus !== 'PRESERVED_LOCAL' && !prev.localMediaId)) return prev;
+          if (prev.uploadStatus === 'UPLOADED' && prev.videoUrl && !prev.videoUrl.startsWith('blob:')) return prev;
+          const rec = prev.localMediaId ? blobById.get(prev.localMediaId) : undefined;
+          if (rec && rec.blob) {
+            const objUrl = URL.createObjectURL(rec.blob);
+            createdObjectUrlsRef.current.push(objUrl);
+            return {
+              ...prev,
+              videoUrl: objUrl,
+              thumbnailUrl: rec.thumbnailDataUrl || prev.thumbnailUrl,
+              uploadStatus: 'PRESERVED_LOCAL',
+              warning: undefined
+            };
+          }
+          unrecoverableNames.push(prev.originalName || '4K Video Walkthrough');
+          return {
+            ...prev,
+            videoUrl: '',
+            uploadStatus: 'UNRECOVERABLE',
+            warning: 'Browser could not preserve this local video file. Please re-select it when online.'
+          };
+        });
+
+        if (unrecoverableNames.length > 0) {
+          setMediaRecoveryWarning(
+            `Some local media files could not be restored from browser storage (${unrecoverableNames.join(', ')}). Please re-select them before submitting.`
+          );
+        }
+      } catch (err) {
+        console.warn('Error rehydrating local draft media:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId, editingDraft?.draftId]);
+
+  // Trigger a safe background sync to the server (uploading pending media first, idempotently via clientDraftId)
+  const triggerServerDraftSync = async (silent: boolean = true): Promise<boolean> => {
+    if (!agentId || isSyncingDraft) return false;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setSyncStatus('LOCAL_ONLY');
+      return false;
+    }
+
+    const snapshot = buildCurrentDraftSnapshot('PENDING_SYNC');
+    if (!snapshot.hasUserEdits || !hasGenuineDraftContent(snapshot)) {
+      return false;
+    }
+
+    setIsSyncingDraft(true);
+    try {
+      const savedLocal = await saveAgentDraft(agentId, snapshot);
+      if (!savedLocal) return false;
+
+      const res = await syncLocalDraftToServer(agentId, savedLocal);
+      if (res.draft.serverPropertyId) {
+        setServerPropertyId(res.draft.serverPropertyId);
+      }
+      // Update any media items that finished uploading to confirmed server URLs
+      if (res.uploadedMediaCount > 0) {
+        setMediaList((prev) =>
+          prev.map((m) => {
+            const updated = res.draft.mediaItems.find((um) => um.id === m.id);
+            if (updated && updated.uploadStatus === 'UPLOADED' && updated.url) {
+              return { ...m, url: updated.url, filename: updated.filename, uploadStatus: 'UPLOADED', localMediaId: undefined, warning: undefined };
+            }
+            return m;
+          })
+        );
+        if (res.draft.fourKVideo && res.draft.fourKVideo.uploadStatus === 'UPLOADED' && res.draft.fourKVideo.videoUrl) {
+          setFourKVideo(res.draft.fourKVideo);
+        }
+      }
+
+      setSyncStatus(res.synced ? 'SYNCED' : (navigator.onLine ? 'PENDING_SYNC' : 'LOCAL_ONLY'));
+      setLastAutoSavedAt(res.draft.updatedAt || new Date().toISOString());
+      setHasSavedDraftOnce(true);
+
+      if (!silent) {
+        if (res.synced) {
+          onShowToast('Draft saved.', 'success');
+        } else if (!navigator.onLine) {
+          onShowToast("You're offline. Your changes are saved on this device.", 'info');
+        } else {
+          onShowToast('Your draft is saved locally and waiting to sync.', 'info');
+        }
+      }
+      return res.synced;
+    } finally {
+      setIsSyncingDraft(false);
+    }
+  };
+
+  // Real-time IndexedDB Auto-Save ONLY when genuine user-entered listing information exists!
+  // Never triggers on an empty form, default values, or merely clicking Next without entering data.
+  useEffect(() => {
+    if (!agentId) return;
+    // Do not create a local draft when editing an already-submitted/approved live property
+    if (editingProperty && editingProperty.verificationStatus && editingProperty.verificationStatus !== 'DRAFT') {
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      try {
+        const snapshot = buildCurrentDraftSnapshot(
+          typeof navigator !== 'undefined' && !navigator.onLine ? 'LOCAL_ONLY' : 'PENDING_SYNC'
+        );
+
+        if (!snapshot.hasUserEdits || !hasGenuineDraftContent(snapshot)) {
+          // Form has no genuine user edits — never create a draft and never set reopen flag!
+          if (!hasSavedDraftOnce) {
+            safeStorage.removeItem(`hostel_ease_wizard_open_${agentId}`);
+          }
+          return;
+        }
+
+        const saved = await saveAgentDraft(agentId, snapshot);
+        if (saved) {
+          setLastAutoSavedAt(saved.savedAt);
+          setHasSavedDraftOnce(true);
+          setSyncStatus(saved.syncStatus);
+          // Mark wizard as safely resumable ONLY because a genuine draft now exists in IndexedDB
+          safeStorage.setItem(`hostel_ease_wizard_open_${agentId}`, saved.draftId);
+        }
       } catch {}
     }, 450);
 
     return () => clearTimeout(timer);
   }, [
-    autosaveKey,
+    agentId,
+    draftId,
+    serverPropertyId,
     currentStep,
     title,
     propertyType,
@@ -763,10 +1036,70 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
     fourKVideo
   ]);
 
-  const handleDiscardAutosave = () => {
-    safeStorage.removeItem(autosaveKey);
-    if (user?.id) safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+  // Immediately persist genuine edits when network drops or page unloads, and auto-sync when connectivity returns!
+  useEffect(() => {
+    if (!agentId) return;
+    if (editingProperty && editingProperty.verificationStatus && editingProperty.verificationStatus !== 'DRAFT') {
+      return;
+    }
+
+    const handleOfflineSave = () => {
+      const snap = buildCurrentDraftSnapshot('LOCAL_ONLY');
+      if (snap.hasUserEdits && hasGenuineDraftContent(snap)) {
+        saveAgentDraft(agentId, snap).then((saved) => {
+          if (saved) {
+            setLastAutoSavedAt(saved.savedAt);
+            setHasSavedDraftOnce(true);
+            setSyncStatus('LOCAL_ONLY');
+            safeStorage.setItem(`hostel_ease_wizard_open_${agentId}`, saved.draftId);
+            onShowToast("You're offline. Your changes are saved on this device.", 'info');
+          }
+        });
+      }
+    };
+
+    const handleOnlineReconnect = () => {
+      const snap = buildCurrentDraftSnapshot('PENDING_SYNC');
+      if (snap.hasUserEdits && hasGenuineDraftContent(snap)) {
+        triggerServerDraftSync(true).then((synced) => {
+          if (synced) {
+            onShowToast('Connection restored — your draft has been synchronized.', 'success');
+          }
+        });
+      }
+    };
+
+    const handleVisibilitySave = () => {
+      if (document.visibilityState === 'hidden') {
+        const snap = buildCurrentDraftSnapshot(navigator.onLine ? 'PENDING_SYNC' : 'LOCAL_ONLY');
+        if (snap.hasUserEdits && hasGenuineDraftContent(snap)) {
+          saveAgentDraft(agentId, snap).catch(() => {});
+        }
+      }
+    };
+
+    window.addEventListener('offline', handleOfflineSave);
+    window.addEventListener('online', handleOnlineReconnect);
+    document.addEventListener('visibilitychange', handleVisibilitySave);
+    return () => {
+      window.removeEventListener('offline', handleOfflineSave);
+      window.removeEventListener('online', handleOnlineReconnect);
+      document.removeEventListener('visibilitychange', handleVisibilitySave);
+    };
+  }, [agentId, draftId, serverPropertyId, currentStep, title, description, address, customLocationName, closestStandingArea, nearbyLandmark, rentAmount, mediaList, fourKVideo]);
+
+  const handleDiscardAutosave = async () => {
+    if (agentId) {
+      await deleteAgentDraft(agentId, draftId);
+      safeStorage.removeItem(`hostel_ease_wizard_open_${agentId}`);
+    }
+    const freshId = createDraftId();
+    setDraftId(freshId);
+    setServerPropertyId(null);
     setRestoredFromDraftBanner(false);
+    setHasSavedDraftOnce(false);
+    setLastAutoSavedAt(null);
+    setMediaRecoveryWarning(null);
     setCurrentStep(1);
     setTitle('');
     setDescription('');
@@ -774,8 +1107,8 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
     setCustomLocationName('');
     setClosestStandingArea('');
     setNearbyLandmark('');
+    setPricingNotes('');
     setFourKVideo(null);
-    window.dispatchEvent(new CustomEvent('hostel_ease_wizard_draft_updated'));
     onShowToast('Started a fresh hostel listing form.', 'info');
   };
 
@@ -825,7 +1158,7 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
   const completeness = calculateScore();
 
-  // Photo Upload Handler (exclusively for authentic photos with canvas compression)
+  // Photo Upload Handler (honest upload status + IndexedDB offline preservation & resume)
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
@@ -838,56 +1171,256 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
     setIsUploading(true);
 
-    // 1. Instant 0ms preview for images
+    // 1. Instant preview items marked UPLOADING (or PRESERVED_LOCAL if offline)
+    const startingOffline = typeof navigator !== 'undefined' && !navigator.onLine;
     const instantItems: MediaUploadItem[] = fileArray.map((file, idx) => {
-      const isFirst = mediaList.length === 0 && idx === 0;
+      const hasRealCover = mediaList.some(m => !m.isDefaultPlaceholder && m.isCover);
+      const isFirst = !hasRealCover && idx === 0;
+      const previewUrl = URL.createObjectURL(file);
+      createdObjectUrlsRef.current.push(previewUrl);
+      const id = `img-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`;
       return {
-        id: `img-instant-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
-        url: URL.createObjectURL(file),
+        id,
+        url: previewUrl,
         filename: file.name,
         originalName: file.name,
         mediaType: 'IMAGE',
         category: isFirst ? 'EXTERIOR' : 'BEDROOM',
         caption: file.name.replace(/\.[^/.]+$/, ''),
-        isCover: isFirst
+        isCover: isFirst,
+        uploadStatus: startingOffline ? 'PRESERVED_LOCAL' : 'UPLOADING',
+        localMediaId: id,
+        fileSize: file.size,
+        mimeType: file.type,
+        isDefaultPlaceholder: false
       };
     });
 
-    setMediaList(prev => [...prev, ...instantItems]);
-    onShowToast(`Instant preview loaded for ${fileArray.length} photo(s). Optimizing in background...`, 'info');
+    // Replace built-in default Unsplash placeholders once the agent uploads their own authentic photos
+    setMediaList(prev => {
+      const nonPlaceholders = prev.filter(m => !isDefaultPlaceholderPhoto(m));
+      return [...nonPlaceholders, ...instantItems];
+    });
 
     try {
-      // 2. High-speed parallel client-side compression (reduces 10MB camera photo to ~250KB WebP)
+      // 2. High-speed parallel client-side compression
       const compressedFiles = await Promise.all(
         fileArray.map(async (f) => {
-          return await compressImageFile(f, { maxWidth: 1600, quality: 0.82, format: 'image/webp' });
+          try {
+            return await compressImageFile(f, { maxWidth: 1600, quality: 0.82, format: 'image/webp' });
+          } catch {
+            return f;
+          }
         })
       );
 
-      // 3. Fast network upload with compressed payload
-      const res = await api.upload.multiple(compressedFiles);
-      if (res && Array.isArray(res.files) && res.files.length > 0) {
-        setMediaList(prev => prev.map(m => {
-          const matchIndex = instantItems.findIndex(inst => inst.id === m.id);
-          if (matchIndex >= 0 && res.files[matchIndex]) {
-            const serverFile = res.files[matchIndex];
+      // Helper to preserve compressed files in IndexedDB if offline or upload fails
+      const preserveAllLocally = async () => {
+        let preservedCount = 0;
+        let failedCount = 0;
+        const results = await Promise.all(
+          instantItems.map(async (inst, i) => {
+            const compFile = compressedFiles[i] || fileArray[i];
+            if (!agentId) {
+              failedCount += 1;
+              return { id: inst.id, preserved: false, reason: 'Please sign in to preserve local media.' };
+            }
+            const res = await saveLocalDraftMedia(agentId, draftId, inst.id, compFile, {
+              kind: 'IMAGE',
+              fileName: compFile.name || inst.filename,
+              mimeType: compFile.type || 'image/webp'
+            });
+            if (res.preserved) preservedCount += 1;
+            else failedCount += 1;
+            return { id: inst.id, ...res };
+          })
+        );
+
+        setMediaList(prev =>
+          prev.map(m => {
+            const r = results.find(x => x.id === m.id);
+            if (!r) return m;
+            if (r.preserved) {
+              return { ...m, uploadStatus: 'PRESERVED_LOCAL', localMediaId: m.id, warning: undefined };
+            }
             return {
               ...m,
-              url: serverFile.url,
-              filename: serverFile.filename
+              uploadStatus: 'UNRECOVERABLE',
+              localMediaId: undefined,
+              warning: r.reason || 'Could not save photo offline — please re-select once online.'
             };
-          }
-          return m;
-        }));
+          })
+        );
+
+        if (failedCount > 0) {
+          onShowToast(
+            `${preservedCount} photo(s) saved on this device; ${failedCount} could not be preserved due to browser storage limits.`,
+            'error'
+          );
+        } else {
+          onShowToast(
+            `You're offline. ${preservedCount} photo(s) saved on this device and will upload automatically when online.`,
+            'info'
+          );
+        }
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await preserveAllLocally();
+        return;
       }
-      onShowToast(`Uploaded ${instantItems.length} photo(s) successfully!`, 'success');
+
+      // 3. Network upload with compressed payload — ONLY mark UPLOADED when server returns valid URLs
+      const res = await api.upload.multiple(compressedFiles);
+      if (res && Array.isArray(res.files) && res.files.length > 0) {
+        let uploadedCount = 0;
+        const failedIndices: number[] = [];
+
+        setMediaList(prev =>
+          prev.map(m => {
+            const matchIndex = instantItems.findIndex(inst => inst.id === m.id);
+            if (matchIndex >= 0) {
+              const serverFile = res.files[matchIndex];
+              if (serverFile?.url) {
+                uploadedCount += 1;
+                return {
+                  ...m,
+                  url: serverFile.url,
+                  filename: serverFile.filename || m.filename,
+                  uploadStatus: 'UPLOADED',
+                  localMediaId: undefined,
+                  warning: undefined
+                };
+              } else {
+                failedIndices.push(matchIndex);
+              }
+            }
+            return m;
+          })
+        );
+
+        if (failedIndices.length > 0) {
+          await preserveAllLocally();
+        } else if (uploadedCount > 0) {
+          onShowToast(`Uploaded ${uploadedCount} photo(s) successfully!`, 'success');
+        }
+      } else {
+        throw new Error('Server did not confirm photo upload');
+      }
     } catch (err: any) {
-      console.warn('Network upload fallback to local preview data URL:', err);
-      onShowToast('Photos saved locally for listing submission', 'info');
+      console.warn('Photo upload interrupted; preserving locally in IndexedDB:', err);
+      const compressedOrOriginal = fileArray;
+      let preservedCount = 0;
+      let failedCount = 0;
+      const results = await Promise.all(
+        instantItems.map(async (inst, i) => {
+          const f = compressedOrOriginal[i];
+          if (!agentId) {
+            failedCount += 1;
+            return { id: inst.id, preserved: false, reason: 'Session missing.' };
+          }
+          const r = await saveLocalDraftMedia(agentId, draftId, inst.id, f, {
+            kind: 'IMAGE',
+            fileName: f.name,
+            mimeType: f.type
+          });
+          if (r.preserved) preservedCount += 1;
+          else failedCount += 1;
+          return { id: inst.id, ...r };
+        })
+      );
+      setMediaList(prev =>
+        prev.map(m => {
+          const r = results.find(x => x.id === m.id);
+          if (!r) return m;
+          return r.preserved
+            ? { ...m, uploadStatus: 'PRESERVED_LOCAL', localMediaId: m.id, warning: undefined }
+            : { ...m, uploadStatus: 'UNRECOVERABLE', localMediaId: undefined, warning: r.reason };
+        })
+      );
+      if (failedCount > 0) {
+        onShowToast('Upload failed and browser storage could not preserve all photos. Please re-select once online.', 'error');
+      } else {
+        onShowToast(`${preservedCount} photo(s) saved on this device — waiting to upload once online.`, 'info');
+      }
     } finally {
       setIsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
+  };
+
+  // Preserve 4K video File locally in IndexedDB if selected while offline or if upload fails
+  const handlePreserveOfflineVideo = async (
+    file: File,
+    meta: { width: number; height: number; duration: number; thumbnailUrl?: string; caption?: string }
+  ): Promise<FourKVideoData> => {
+    const localMediaId = `vid-local-${Date.now()}`;
+    const is4K = checkIs4KResolution(meta.width, meta.height);
+    const resolutionStr = `${meta.width}×${meta.height} (${is4K ? '4K UHD' : 'Standard HD'})`;
+    const previewUrl = URL.createObjectURL(file);
+    createdObjectUrlsRef.current.push(previewUrl);
+
+    if (!agentId) {
+      return {
+        id: localMediaId,
+        videoUrl: '',
+        thumbnailUrl: meta.thumbnailUrl,
+        width: meta.width,
+        height: meta.height,
+        resolution: resolutionStr,
+        fileSize: file.size,
+        duration: meta.duration,
+        caption: meta.caption,
+        status: 'PENDING',
+        uploadStatus: 'UNRECOVERABLE',
+        originalName: file.name,
+        mimeType: file.type,
+        warning: 'Please sign in before attaching local media.'
+      };
+    }
+
+    const res = await saveLocalDraftMedia(agentId, draftId, localMediaId, file, {
+      kind: 'VIDEO',
+      fileName: file.name,
+      mimeType: file.type || 'video/mp4',
+      thumbnailDataUrl: meta.thumbnailUrl
+    });
+
+    if (res.preserved) {
+      return {
+        id: localMediaId,
+        videoUrl: previewUrl,
+        thumbnailUrl: meta.thumbnailUrl,
+        width: meta.width,
+        height: meta.height,
+        resolution: resolutionStr,
+        fileSize: file.size,
+        duration: meta.duration,
+        caption: meta.caption,
+        status: 'PENDING',
+        uploadStatus: 'PRESERVED_LOCAL',
+        localMediaId,
+        originalName: file.name,
+        mimeType: file.type || 'video/mp4'
+      };
+    }
+
+    return {
+      id: localMediaId,
+      videoUrl: '',
+      thumbnailUrl: meta.thumbnailUrl,
+      width: meta.width,
+      height: meta.height,
+      resolution: resolutionStr,
+      fileSize: file.size,
+      duration: meta.duration,
+      caption: meta.caption,
+      status: 'PENDING',
+      uploadStatus: 'UNRECOVERABLE',
+      originalName: file.name,
+      mimeType: file.type || 'video/mp4',
+      warning: res.reason
+    };
   };
 
   const handleToggleAmenity = (key: string) => {
@@ -907,20 +1440,126 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
   };
 
 
-  // Submit Handler
+  // Submit Handler — requires real server confirmation before marking submitted or removing draft
   const handleFinalSubmit = async (isDraft: boolean) => {
     if (submitting) return;
 
+    const currentSnapshot = buildCurrentDraftSnapshot(
+      typeof navigator !== 'undefined' && !navigator.onLine ? 'LOCAL_ONLY' : 'PENDING_SYNC'
+    );
+
+    if (isDraft) {
+      if (!currentSnapshot.hasUserEdits || !hasGenuineDraftContent(currentSnapshot)) {
+        onShowToast('Please enter some hostel information (name, location, or description) before saving a draft.', 'info');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        if (agentId) {
+          const savedLocal = await saveAgentDraft(agentId, currentSnapshot);
+          if (savedLocal) {
+            setHasSavedDraftOnce(true);
+            setLastAutoSavedAt(savedLocal.savedAt);
+            safeStorage.removeItem(`hostel_ease_wizard_open_${agentId}`);
+          }
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setSyncStatus('LOCAL_ONLY');
+            onShowToast("You're offline. Your changes are saved on this device.", 'info');
+            onComplete(true);
+            return;
+          }
+          if (savedLocal) {
+            const syncRes = await syncLocalDraftToServer(agentId, savedLocal);
+            if (syncRes.draft.serverPropertyId) {
+              setServerPropertyId(syncRes.draft.serverPropertyId);
+            }
+            setSyncStatus(syncRes.synced ? 'SYNCED' : 'PENDING_SYNC');
+            if (syncRes.synced) {
+              onShowToast('Draft saved.', 'success');
+            } else {
+              onShowToast('Your draft is saved locally and waiting to sync.', 'info');
+            }
+          }
+        }
+        onComplete(true);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    // FINAL SUBMISSION FOR VERIFICATION
     if (!title.trim()) {
-      onShowToast('Please provide a hostel title', 'error');
+      onShowToast('Please provide a hostel title before submitting.', 'error');
       setCurrentStep(1);
+      return;
+    }
+
+    // Never pretend submission succeeded while offline!
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (agentId) {
+        const saved = await saveAgentDraft(agentId, { ...currentSnapshot, syncStatus: 'LOCAL_ONLY' });
+        if (saved) {
+          setSyncStatus('LOCAL_ONLY');
+          setLastAutoSavedAt(saved.savedAt);
+          setHasSavedDraftOnce(true);
+          safeStorage.setItem(`hostel_ease_wizard_open_${agentId}`, saved.draftId);
+        }
+      }
+      onShowToast(
+        "You're offline. Submission has not succeeded yet — your changes are saved on this device so you can submit when internet returns.",
+        'error'
+      );
+      return;
+    }
+
+    // Warn if any selected media file could not be recovered from browser storage
+    const unrecoverableMedia = mediaList.filter(m => m.uploadStatus === 'UNRECOVERABLE');
+    if (unrecoverableMedia.length > 0 || fourKVideo?.uploadStatus === 'UNRECOVERABLE') {
+      onShowToast(
+        'Some local media files could not be recovered from browser storage. Please remove or re-select them in Step 6 / Step 7 before submitting.',
+        'error'
+      );
+      setCurrentStep(unrecoverableMedia.length > 0 ? 6 : 7);
       return;
     }
 
     setSubmitting(true);
     try {
+      // Upload any preserved local photos/videos first before submitting the hostel
+      let finalMediaList = mediaList;
+      let finalFourKVideo = fourKVideo;
+      const hasPendingLocalMedia =
+        mediaList.some(m => m.uploadStatus === 'PRESERVED_LOCAL') ||
+        fourKVideo?.uploadStatus === 'PRESERVED_LOCAL';
+
+      if (hasPendingLocalMedia && agentId) {
+        onShowToast('Uploading pending local photos/videos before submission...', 'info');
+        const tempDraft = await saveAgentDraft(agentId, currentSnapshot);
+        if (tempDraft) {
+          const uploadRes = await uploadPendingDraftMedia(agentId, tempDraft);
+          if (uploadRes.failedCount > 0) {
+            await saveAgentDraft(agentId, {
+              ...tempDraft,
+              mediaItems: uploadRes.mediaItems,
+              fourKVideo: uploadRes.fourKVideo,
+              syncStatus: navigator.onLine ? 'PENDING_SYNC' : 'LOCAL_ONLY'
+            });
+            onShowToast(
+              `Submission paused: ${uploadRes.failedCount} local media file(s) failed to upload. Your draft is safely preserved — please retry once your connection is stable.`,
+              'error'
+            );
+            return;
+          }
+          finalMediaList = uploadRes.mediaItems as MediaUploadItem[];
+          finalFourKVideo = uploadRes.fourKVideo;
+          setMediaList(finalMediaList);
+          setFourKVideo(finalFourKVideo);
+        }
+      }
+
       const finalAddress = isCustomArea && customLocationName.trim()
-        ? `${customLocationName.trim()}, ${address.trim()}`
+        ? `${customLocationName.trim()}${address.trim() ? `, ${address.trim()}` : ''}`
         : address.trim();
 
       const safeAreaId = (isCustomArea || areaId === 'custom' || !areaId)
@@ -941,7 +1580,16 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         };
       });
 
+      const uploadedImages = finalMediaList.filter(
+        m => m.mediaType === 'IMAGE' && m.url && !m.url.startsWith('blob:')
+      );
+      const confirmedVideo =
+        finalFourKVideo && finalFourKVideo.videoUrl && !finalFourKVideo.videoUrl.startsWith('blob:')
+          ? finalFourKVideo
+          : null;
+
       const payload = {
+        clientDraftId: draftId,
         title: title.trim(),
         areaId: safeAreaId,
         areaName: closestStandingArea.trim() || customLocationName.trim() || (areas.find(a => a.id === safeAreaId)?.name) || 'Under G',
@@ -955,25 +1603,26 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         distanceFromCampusKm: travelEstimate.distanceKm,
         selectedGate: travelEstimate.nearestGateName || selectedGate,
         walkingMinutes: travelEstimate.minutes,
-        has4KVideo: Boolean(fourKVideo?.videoUrl),
-        videoTourUrl: fourKVideo?.videoUrl || undefined,
-        videoVerificationStatus: fourKVideo?.status || (fourKVideo?.videoUrl ? 'PENDING_AUDIT' : 'NONE'),
-        fourKVideo: fourKVideo ? {
-          id: fourKVideo.id,
-          videoUrl: fourKVideo.videoUrl,
-          thumbnailUrl: fourKVideo.thumbnailUrl,
-          width: fourKVideo.width || 3840,
-          height: fourKVideo.height || 2160,
-          resolution: fourKVideo.resolution || '3840x2160 (4K UHD)',
-          fileSize: fourKVideo.fileSize || 0,
-          duration: fourKVideo.duration || 0,
-          caption: fourKVideo.caption,
-          status: fourKVideo.status || 'PENDING'
+        has4KVideo: Boolean(confirmedVideo?.videoUrl),
+        videoTourUrl: confirmedVideo?.videoUrl || undefined,
+        videoVerificationStatus: confirmedVideo?.status || (confirmedVideo?.videoUrl ? 'PENDING_AUDIT' : 'NONE'),
+        fourKVideo: confirmedVideo ? {
+          id: confirmedVideo.id,
+          videoUrl: confirmedVideo.videoUrl,
+          thumbnailUrl: confirmedVideo.thumbnailUrl,
+          width: confirmedVideo.width || 3840,
+          height: confirmedVideo.height || 2160,
+          resolution: confirmedVideo.resolution || '3840x2160 (4K UHD)',
+          fileSize: confirmedVideo.fileSize || 0,
+          duration: confirmedVideo.duration || 0,
+          caption: confirmedVideo.caption,
+          status: confirmedVideo.status || 'PENDING'
         } : undefined,
         propertyType,
         genderPreference,
         totalRooms: sanitizedRoomsList.reduce((acc, r) => acc + r.total, 0),
-        isDraft,
+        isDraft: false,
+        submitForReview: true,
         pricing: {
           period: 'YEARLY',
           rentAmount: parseFloat(rentAmount) || 0,
@@ -985,7 +1634,7 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         },
         amenityKeys,
         mediaItems: [
-          ...mediaList.filter(m => m.mediaType === 'IMAGE').map(m => ({
+          ...uploadedImages.map(m => ({
             type: 'IMAGE',
             mediaType: 'IMAGE',
             category: m.category,
@@ -994,49 +1643,36 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
             caption: m.caption,
             isCover: m.isCover
           })),
-          ...(fourKVideo?.videoUrl ? [{
+          ...(confirmedVideo?.videoUrl ? [{
             type: 'VIDEO',
             mediaType: 'VIDEO',
             category: 'VIDEO_WALKTHROUGH' as MediaCategory,
             cat: 'VIDEO_WALKTHROUGH' as MediaCategory,
-            url: fourKVideo.videoUrl,
-            thumbnailUrl: fourKVideo.thumbnailUrl,
-            caption: fourKVideo.caption || `${title.trim()} 4K Walkthrough Tour`,
+            url: confirmedVideo.videoUrl,
+            thumbnailUrl: confirmedVideo.thumbnailUrl,
+            caption: confirmedVideo.caption || `${title.trim()} 4K Walkthrough Tour`,
             isCover: false
           }] : [])
         ],
         roomsList: sanitizedRoomsList
       };
 
-      const targetPropId = editingProperty?.id || initialData?.id;
+      const targetPropId = serverPropertyId || editingProperty?.id || initialData?.id;
 
-      try {
-        if (!navigator.onLine && !isDraft) {
-          onShowToast('You are currently offline. Your hostel has been safely saved in My Hostel Drafts — you can submit it once internet returns!', 'info');
-          onComplete(true);
-          return;
-        }
-        if (targetPropId) {
-          await api.provider.updateListing(targetPropId, { ...payload, submitForReview: !isDraft });
-          onShowToast(isDraft ? 'Draft updated!' : 'Hostel submitted to My Hostels & Admin Verification Queue!', 'success');
-        } else {
-          await api.provider.createListing(payload);
-          onShowToast(isDraft ? 'Hostel saved as Draft!' : 'Hostel submitted! Now visible in My Hostels & Admin Verification Queue.', 'success');
-        }
-        safeStorage.removeItem(autosaveKey);
-        onComplete(isDraft);
-      } catch (err: any) {
-        if (err?.status === 409 || err?.isDuplicate || err?.message?.toLowerCase().includes('duplicate') || err?.message?.toLowerCase().includes('already exists')) {
-          const msg = err.message || 'A hostel with this title and address already exists in your account.';
-          onShowToast(msg, 'error');
-          setDuplicateWarning(msg);
-          setCurrentStep(1);
-          return;
-        }
-        console.warn('Network submission error handled gracefully:', err);
-        onShowToast(isDraft ? 'Hostel saved as Draft!' : 'Network interrupted — hostel saved safely in My Hostel Drafts so you can continue when back online.', 'info');
-        onComplete(true);
+      // Require confirmed backend response before marking submitted & removing local draft!
+      if (targetPropId) {
+        await api.provider.updateListing(targetPropId, payload);
+      } else {
+        await api.provider.createListing(payload);
       }
+
+      // Confirmed server submission — now clean up local draft & media so it never shows as both submitted and draft
+      if (agentId) {
+        await deleteAgentDraft(agentId, draftId);
+        safeStorage.removeItem(`hostel_ease_wizard_open_${agentId}`);
+      }
+      onShowToast('Hostel submitted! Now visible in My Hostels & Admin Verification Queue.', 'success');
+      onComplete(false);
     } catch (err: any) {
       if (err?.status === 409 || err?.isDuplicate || err?.message?.toLowerCase().includes('duplicate') || err?.message?.toLowerCase().includes('already exists')) {
         const msg = err.message || 'A hostel with this title and address already exists in your account.';
@@ -1045,8 +1681,28 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         setCurrentStep(1);
         return;
       }
-      console.error('Wizard form handling error:', err);
-      onShowToast(err.message || 'Failed to submit hostel listing', 'error');
+      // Preserve unfinished work safely in IndexedDB and be honest that submission has NOT succeeded yet!
+      const nextStatus: DraftSyncStatus = typeof navigator !== 'undefined' && !navigator.onLine ? 'LOCAL_ONLY' : 'PENDING_SYNC';
+      if (agentId) {
+        const preserved = await saveAgentDraft(agentId, {
+          ...currentSnapshot,
+          syncStatus: nextStatus,
+          lastSyncError: err?.message || 'Submission did not reach the server.'
+        });
+        if (preserved) {
+          setSyncStatus(nextStatus);
+          setLastAutoSavedAt(preserved.savedAt);
+          setHasSavedDraftOnce(true);
+          safeStorage.setItem(`hostel_ease_wizard_open_${agentId}`, preserved.draftId);
+        }
+      }
+      console.error('Hostel submission failed (draft preserved locally):', err);
+      onShowToast(
+        !navigator.onLine
+          ? "Submission did not complete because you're offline. Your changes are safely saved on this device."
+          : `Submission has not succeeded yet (${err?.message || 'network error'}). Your unfinished listing is saved locally so you can retry safely.`,
+        'error'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -1184,38 +1840,81 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
         </div>
       </div>
 
-      {/* Offline & Auto-Saved Draft Recovery Banners */}
+      {/* Honest Draft Sync & Offline Status Banners */}
       {!isOnline && (
         <div className="px-4 sm:px-6 py-3 bg-amber-500/15 border-b border-amber-500/40 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
           <div className="flex items-center gap-2 font-bold">
             <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-            <span>You're offline — all progress is auto-saved as a Draft. Refreshing will keep you on Step {currentStep}, and it stays in My Hostel Drafts until internet returns.</span>
+            <span>
+              {hasSavedDraftOnce
+                ? "You're offline. Your changes are saved on this device."
+                : "You're offline. Once you enter hostel details, your changes will be saved on this device."}
+            </span>
           </div>
         </div>
       )}
 
-      {restoredFromDraftBanner && (
-        <div className="px-4 sm:px-6 py-2.5 bg-emerald-50 dark:bg-emerald-950/50 border-b border-emerald-200 dark:border-emerald-800/70 flex items-center justify-between gap-2 text-xs">
-          <span className="font-bold text-emerald-900 dark:text-emerald-300 flex items-center gap-1.5">
-            <Save className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            Resumed your saved draft at Step {currentStep}{lastAutoSavedAt ? ` (saved ${new Date(lastAutoSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : ''}
+      {isOnline && hasSavedDraftOnce && (
+        <div
+          className={`px-4 sm:px-6 py-2.5 border-b flex items-center justify-between gap-2 text-xs ${
+            syncStatus === 'SYNCED'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200'
+              : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
+          }`}
+        >
+          <span className="font-bold flex items-center gap-1.5">
+            {syncStatus === 'SYNCED' ? (
+              <Cloud className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            ) : (
+              <CloudOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            )}
+            <span>
+              {isSyncingDraft ? 'Syncing draft...' : getDraftSyncMessage(syncStatus, isOnline)}
+            </span>
+            {lastAutoSavedAt && (
+              <span className="font-normal opacity-75">
+                ({new Date(lastAutoSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})
+              </span>
+            )}
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleDiscardAutosave}
-              className="text-[11px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
-            >
-              Start Fresh
-            </button>
-            <button
-              type="button"
-              onClick={() => setRestoredFromDraftBanner(false)}
-              className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+            {syncStatus !== 'SYNCED' && (
+              <button
+                type="button"
+                disabled={isSyncingDraft}
+                onClick={() => triggerServerDraftSync(false)}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${isSyncingDraft ? 'animate-spin' : ''}`} />
+                Sync Now
+              </button>
+            )}
+            {restoredFromDraftBanner && (
+              <button
+                type="button"
+                onClick={handleDiscardAutosave}
+                className="text-[11px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+              >
+                Start Fresh
+              </button>
+            )}
           </div>
+        </div>
+      )}
+
+      {mediaRecoveryWarning && (
+        <div className="px-4 sm:px-6 py-2.5 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-800 flex items-center justify-between gap-2 text-xs text-rose-900 dark:text-rose-200">
+          <span className="font-semibold flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{mediaRecoveryWarning}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setMediaRecoveryWarning(null)}
+            className="p-1 text-rose-500 hover:text-rose-700 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -2187,7 +2886,12 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
 
                         <button
                           type="button"
-                          onClick={() => setMediaList(mediaList.filter(m => m.id !== item.id))}
+                          onClick={() => {
+                            if (agentId && item.localMediaId) {
+                              deleteLocalDraftMedia(agentId, draftId, item.localMediaId).catch(() => {});
+                            }
+                            setMediaList(mediaList.filter(m => m.id !== item.id));
+                          }}
                           className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
                           title="Delete photo"
                         >
@@ -2206,6 +2910,33 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
                         className="w-full text-[10px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded px-1.5 py-0.5 text-slate-900 dark:text-white placeholder:text-slate-400"
                       />
 
+                      <div className="flex items-center justify-between gap-2">
+                        {item.uploadStatus === 'PRESERVED_LOCAL' && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
+                            Saved on device • Pending upload
+                          </span>
+                        )}
+                        {item.uploadStatus === 'UPLOADING' && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-blue-100 text-blue-800">
+                            Uploading...
+                          </span>
+                        )}
+                        {item.uploadStatus === 'UNRECOVERABLE' && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300">
+                            Needs re-selection
+                          </span>
+                        )}
+                        {item.uploadStatus === 'UPLOADED' && !item.isDefaultPlaceholder && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300">
+                            Uploaded
+                          </span>
+                        )}
+                      </div>
+
+                      {item.warning && (
+                        <p className="text-[10px] text-rose-600 dark:text-rose-400 leading-tight">{item.warning}</p>
+                      )}
+
                       {!item.isCover && (
                         <button
                           type="button"
@@ -2221,6 +2952,22 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {mediaList.some(m => m.uploadStatus === 'PRESERVED_LOCAL') && isOnline && (
+              <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-center justify-between gap-3 text-xs">
+                <span className="font-semibold text-amber-900 dark:text-amber-200">
+                  {mediaList.filter(m => m.uploadStatus === 'PRESERVED_LOCAL').length} local photo(s) are waiting to upload now that you are online.
+                </span>
+                <button
+                  type="button"
+                  disabled={isSyncingDraft}
+                  onClick={() => triggerServerDraftSync(false)}
+                  className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {isSyncingDraft ? 'Uploading...' : 'Upload Pending Media'}
+                </button>
               </div>
             )}
           </div>
@@ -2240,7 +2987,8 @@ export const HostelCreationWizard: React.FC<HostelCreationWizardProps> = ({
               initialVideo={fourKVideo}
               onVideoChange={setFourKVideo}
               onShowToast={onShowToast}
-              propertyId={editingProperty?.id || initialData?.id}
+              onPreserveOfflineVideo={handlePreserveOfflineVideo}
+              propertyId={serverPropertyId || editingProperty?.id || initialData?.id}
               propertyName={title}
             />
           </div>

@@ -3737,8 +3737,9 @@ export const api = {
 
     async getMyListings(): Promise<{ properties: Property[] }> {
       const user = getCurrentUser();
-      const localProps = getLocalProperties(user?.id, user?.email);
-      let backendProps: Property[] = [];
+      if (!user?.id) {
+        return { properties: [] };
+      }
 
       try {
         const res = await fetchUserDirectoryApi('/provider/properties', {
@@ -3747,24 +3748,26 @@ export const api = {
         if (res.ok) {
           const data = await res.json();
           if (data && Array.isArray(data.properties)) {
-            backendProps = data.properties;
+            // Backend is the authoritative source for this authenticated Agent's server properties & drafts.
+            // Filter strictly by current authenticated user id to guarantee zero cross-agent leakage.
+            const ownServerProps = (data.properties as Property[]).filter((p: any) => {
+              const pid = String(p?.providerId || p?.provider?.id || '').trim();
+              return !pid || pid === String(user.id).trim();
+            });
+            return { properties: ownServerProps };
           }
         }
       } catch (err) {
-        console.warn('Backend getMyListings unreachable:', err);
+        console.warn('Backend getMyListings unreachable (using strictly scoped offline cache):', err);
       }
 
-      const combined = [...backendProps];
-      for (const bp of backendProps) {
-        saveLocalProperty(bp);
-      }
-      for (const lp of localProps) {
-        if (!combined.some(bp => bp.id === lp.id || (bp.title && lp.title && bp.title.toLowerCase().trim() === lp.title.toLowerCase().trim()))) {
-          combined.push(lp);
-        }
-      }
-
-      return { properties: combined };
+      // Offline-only fallback: strictly match current user.id and NEVER return demo/default DRAFT fixtures
+      const localProps = getLocalProperties(user.id, user.email).filter(
+        (p: any) =>
+          String(p?.providerId || p?.provider?.id || '').trim() === String(user.id).trim() &&
+          !(p?.id && String(p.id).startsWith('prop-test-'))
+      );
+      return { properties: localProps };
     },
 
     async checkDuplicate(title: string, areaId: string, address?: string): Promise<{ isDuplicate: boolean; message?: string }> {
@@ -3912,45 +3915,47 @@ export const api = {
           const json = await res.json();
           newProp.id = json.propertyId || propertyId;
           newProp.slug = json.slug || slug;
-          saveLocalProperty(newProp);
+          if (!data.isDraft) {
+            saveLocalProperty(newProp);
 
-          // Notification for Agent
-          addIsolatedNotification({
-            userId: currentUserId,
-            title: 'Hostel Submitted for Verification',
-            message: `"${newProp.title}" was registered and is in the Admin Verification Queue.`,
-            type: 'LISTING'
-          });
-
-          // Notification & Audit Trail for Super Admin
-          try {
-            const adminAudit = JSON.parse(localStorage.getItem('hostel_ease_admin_audit_logs') || '[]');
-            adminAudit.unshift({
-              id: `audit-${Date.now()}`,
-              actorId: currentUserId,
-              actorName: user?.fullName || 'Agent',
-              actorEmail: user?.email || 'landlord@hostelease.ng',
-              actorRole: 'PROVIDER',
-              action: 'HOSTEL_VERIFICATION_SUBMITTED',
-              entityType: 'PROPERTY',
-              entityId: newProp.id,
-              details: `Submitted new hostel "${newProp.title}" in ${areaName} (Rent: ₦${rent.toLocaleString()}/yr) for physical 8-point verification.`,
-              createdAt: new Date().toISOString()
+            // Notification for Agent
+            addIsolatedNotification({
+              userId: currentUserId,
+              title: 'Hostel Submitted for Verification',
+              message: `"${newProp.title}" was registered and is in the Admin Verification Queue.`,
+              type: 'LISTING'
             });
-            localStorage.setItem('hostel_ease_admin_audit_logs', JSON.stringify(adminAudit.slice(0, 50)));
 
-            const adminNotifs = JSON.parse(localStorage.getItem('hostel_ease_admin_notifications') || '[]');
-            adminNotifs.unshift({
-              id: `admin-notif-${Date.now()}`,
-              title: '🏢 New Hostel Awaiting Verification',
-              message: `Agent "${user?.fullName || 'Agent'}" submitted "${newProp.title}" in ${areaName} for physical verification.`,
-              type: 'VERIFICATION',
-              entityId: newProp.id,
-              read: false,
-              createdAt: new Date().toISOString()
-            });
-            localStorage.setItem('hostel_ease_admin_notifications', JSON.stringify(adminNotifs.slice(0, 50)));
-          } catch {}
+            // Notification & Audit Trail for Super Admin
+            try {
+              const adminAudit = JSON.parse(localStorage.getItem('hostel_ease_admin_audit_logs') || '[]');
+              adminAudit.unshift({
+                id: `audit-${Date.now()}`,
+                actorId: currentUserId,
+                actorName: user?.fullName || 'Agent',
+                actorEmail: user?.email || 'landlord@hostelease.ng',
+                actorRole: 'PROVIDER',
+                action: 'HOSTEL_VERIFICATION_SUBMITTED',
+                entityType: 'PROPERTY',
+                entityId: newProp.id,
+                details: `Submitted new hostel "${newProp.title}" in ${areaName} (Rent: ₦${rent.toLocaleString()}/yr) for physical 8-point verification.`,
+                createdAt: new Date().toISOString()
+              });
+              localStorage.setItem('hostel_ease_admin_audit_logs', JSON.stringify(adminAudit.slice(0, 50)));
+
+              const adminNotifs = JSON.parse(localStorage.getItem('hostel_ease_admin_notifications') || '[]');
+              adminNotifs.unshift({
+                id: `admin-notif-${Date.now()}`,
+                title: '🏢 New Hostel Awaiting Verification',
+                message: `Agent "${user?.fullName || 'Agent'}" submitted "${newProp.title}" in ${areaName} for physical verification.`,
+                type: 'VERIFICATION',
+                entityId: newProp.id,
+                read: false,
+                createdAt: new Date().toISOString()
+              });
+              localStorage.setItem('hostel_ease_admin_notifications', JSON.stringify(adminNotifs.slice(0, 50)));
+            } catch {}
+          }
 
           window.dispatchEvent(new CustomEvent('hostel_ease_properties_updated', { detail: newProp }));
           return json;
@@ -3966,41 +3971,17 @@ export const api = {
         }
 
         const errData = await res.json().catch(() => ({}));
-        console.warn('Backend createListing non-ok response:', res.status, errData);
+        const serverErr: any = new Error(errData.error || `Server rejected listing request (HTTP ${res.status})`);
+        serverErr.status = res.status;
+        throw serverErr;
       } catch (err: any) {
-        if (err?.status === 409 || err?.isDuplicate) {
+        if (err?.status === 409 || err?.isDuplicate || err?.status) {
           throw err;
         }
-        console.warn('Backend createListing failed, checking offline store:', err);
+        const netErr: any = new Error(err?.message || 'Unable to reach the server right now. Please check your internet connection.');
+        netErr.isNetworkError = true;
+        throw netErr;
       }
-
-      // Check local duplicate before saving offline fallback
-      const existingProps = getLocalProperties(currentUserId, user?.email);
-      const isLocalDuplicate = existingProps.some(p => 
-        p.title.trim().toLowerCase() === (data.title || '').trim().toLowerCase() &&
-        p.address.trim().toLowerCase() === (data.address || '').trim().toLowerCase()
-      );
-      if (isLocalDuplicate) {
-        const conflictError: any = new Error('A hostel with this title and address already exists in your account.');
-        conflictError.status = 409;
-        conflictError.isDuplicate = true;
-        throw conflictError;
-      }
-
-      // Resilient offline fallback: Save property locally once and dispatch event
-      saveLocalProperty(newProp);
-      addIsolatedNotification({
-        userId: currentUserId,
-        title: 'Hostel Submitted for Verification',
-        message: `"${newProp.title}" was registered locally and is in the Admin Verification Queue.`,
-        type: 'LISTING'
-      });
-      window.dispatchEvent(new CustomEvent('hostel_ease_properties_updated', { detail: newProp }));
-      return {
-        message: 'Hostel added and submitted for review',
-        propertyId: newProp.id,
-        slug: newProp.slug
-      };
     },
 
     async updateListing(id: string, data: any): Promise<{ message: string }> {
@@ -4016,18 +3997,17 @@ export const api = {
           window.dispatchEvent(new CustomEvent('hostel_ease_properties_updated'));
           return json;
         }
-      } catch (err) {
-        console.warn('Backend updateListing failed, updating local storage:', err);
-      }
 
-      const all = getLocalProperties('all');
-      const idx = all.findIndex(p => p.id === id);
-      if (idx >= 0) {
-        all[idx] = { ...all[idx], ...data };
-        saveLocalProperty(all[idx]);
+        const errData = await res.json().catch(() => ({}));
+        const serverErr: any = new Error(errData.error || `Failed to update hostel listing (HTTP ${res.status})`);
+        serverErr.status = res.status;
+        throw serverErr;
+      } catch (err: any) {
+        if (err?.status) throw err;
+        const netErr: any = new Error(err?.message || 'Unable to reach the server right now.');
+        netErr.isNetworkError = true;
+        throw netErr;
       }
-      window.dispatchEvent(new CustomEvent('hostel_ease_properties_updated'));
-      return { message: 'Hostel updated successfully' };
     },
 
     async deleteListing(id: string): Promise<{ success: boolean; message: string }> {
@@ -4036,6 +4016,12 @@ export const api = {
         headers: { ...getAuthHeader() }
       });
       const data = await handleResponse<{ success: boolean; message: string }>(res);
+      try {
+        const cached = getLocalProperties('all').filter(p => p.id !== id);
+        localStorage.setItem('hostel_ease_properties', JSON.stringify(cached));
+        const memIdx = DEFAULT_PROPERTIES.findIndex(p => p.id === id);
+        if (memIdx >= 0) DEFAULT_PROPERTIES.splice(memIdx, 1);
+      } catch {}
       window.dispatchEvent(new CustomEvent('hostel_ease_properties_updated'));
       return data;
     },

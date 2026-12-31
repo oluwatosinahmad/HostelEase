@@ -11,6 +11,7 @@ const DEFAULT_COVER_IMAGE =
 
 export interface DurablePropertyRecord {
   id: string;
+  clientDraftId?: string;
   slug: string;
   title: string;
   description: string;
@@ -166,6 +167,7 @@ export async function resolveDurablePropertyForMessaging(
 function toFrontendProperty(p: DurablePropertyRecord): any {
   return {
     id: p.id,
+    clientDraftId: p.clientDraftId,
     slug: p.slug,
     title: p.title,
     description: p.description,
@@ -619,7 +621,10 @@ export async function handlePropertyAndVideoRequest(
   if (pathname === '/api/provider/properties' && req.method === 'GET') {
     const [durableProps, users] = await Promise.all([loadDurableProperties(store), loadUsers(store)]);
     const usersById = new Map(users.map((u) => [u.id, u]));
-    const snapProps = normalizeSnapshotProperties(usersById).filter((p) => p.providerId === authUser.id);
+    // Never leak static snapshot test/DRAFT fixtures into any Agent's real portfolio
+    const snapProps = normalizeSnapshotProperties(usersById).filter(
+      (p) => p.providerId === authUser.id && p.verificationStatus !== 'DRAFT' && !p.id.startsWith('prop-test-')
+    );
     const myDurable = durableProps.filter((p) => p.providerId === authUser.id);
 
     const map = new Map<string, DurablePropertyRecord>();
@@ -635,7 +640,9 @@ export async function handlePropertyAndVideoRequest(
   if (pathname === '/api/provider/dashboard' && req.method === 'GET') {
     const [durableProps, users] = await Promise.all([loadDurableProperties(store), loadUsers(store)]);
     const usersById = new Map(users.map((u) => [u.id, u]));
-    const snapProps = normalizeSnapshotProperties(usersById).filter((p) => p.providerId === authUser.id);
+    const snapProps = normalizeSnapshotProperties(usersById).filter(
+      (p) => p.providerId === authUser.id && p.verificationStatus !== 'DRAFT' && !p.id.startsWith('prop-test-')
+    );
     const myDurable = durableProps.filter((p) => p.providerId === authUser.id);
 
     const map = new Map<string, DurablePropertyRecord>();
@@ -685,16 +692,42 @@ export async function handlePropertyAndVideoRequest(
       return jsonResponse({ error: 'Invalid JSON request body' }, 400);
     }
 
-    const title = String(body.title || '').trim();
-    if (!title) {
+    const isDraft = Boolean(body.isDraft) && !Boolean(body.submitForReview);
+    const rawTitle = String(body.title || '').trim();
+    const hasMeaningfulDraftData =
+      rawTitle.length > 0 ||
+      String(body.description || '').trim().length > 0 ||
+      String(body.address || '').trim().length > 0 ||
+      String(body.customLocationName || '').trim().length > 0 ||
+      String(body.closestStandingArea || '').trim().length > 0 ||
+      String(body.nearbyLandmark || '').trim().length > 0;
+
+    if (!isDraft && !rawTitle) {
       return jsonResponse({ error: 'Hostel name is required' }, 400);
     }
+    if (isDraft && !hasMeaningfulDraftData) {
+      return jsonResponse({ error: 'Cannot save an empty draft without listing details' }, 400);
+    }
+
+    const title = rawTitle || 'Untitled Hostel Draft';
+    const clientDraftId = typeof body.clientDraftId === 'string' && body.clientDraftId.trim()
+      ? body.clientDraftId.trim()
+      : undefined;
 
     const durableProps = await loadDurableProperties(store);
-    const isDraft = Boolean(body.isDraft);
     const nowIso = new Date().toISOString();
-    const id = `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const slug = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48)}-${Date.now().toString(36)}`;
+
+    // Idempotent upsert by clientDraftId strictly scoped to authenticated authUser.id
+    const existingByDraftIdx = clientDraftId
+      ? durableProps.findIndex((p) => p.providerId === authUser.id && p.clientDraftId === clientDraftId)
+      : -1;
+
+    const id = existingByDraftIdx >= 0
+      ? durableProps[existingByDraftIdx].id
+      : `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const slug = existingByDraftIdx >= 0
+      ? durableProps[existingByDraftIdx].slug
+      : `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48)}-${Date.now().toString(36)}`;
 
     const mediaItems = Array.isArray(body.mediaItems) ? body.mediaItems : Array.isArray(body.media) ? body.media : [];
     const coverImg =
@@ -729,12 +762,13 @@ export async function handlePropertyAndVideoRequest(
 
     const newProp: DurablePropertyRecord = {
       id,
+      clientDraftId,
       slug,
       title,
-      description: String(body.description || 'Verified student accommodation near LAUTECH.'),
+      description: String(body.description || (isDraft ? '' : 'Verified student accommodation near LAUTECH.')),
       propertyType: String(body.propertyType || 'SELF_CONTAIN'),
       genderPreference: String(body.genderPreference || 'ANY'),
-      address: String(body.address || `${areaName}, Ogbomoso`),
+      address: String(body.address || (isDraft ? '' : `${areaName}, Ogbomoso`)),
       areaId,
       areaName,
       customLocationName: body.customLocationName ? String(body.customLocationName).trim() : undefined,
@@ -770,11 +804,15 @@ export async function handlePropertyAndVideoRequest(
       providerPhone: authUser.phone || '',
       providerEmail: authUser.email,
       providerAvatar: authUser.avatarUrl || null,
-      createdAt: nowIso,
+      createdAt: existingByDraftIdx >= 0 ? durableProps[existingByDraftIdx].createdAt : nowIso,
       updatedAt: nowIso
     };
 
-    durableProps.unshift(newProp);
+    if (existingByDraftIdx >= 0) {
+      durableProps[existingByDraftIdx] = newProp;
+    } else {
+      durableProps.unshift(newProp);
+    }
     await saveDurableProperties(store, durableProps);
 
     // Immediately register any attached 4K video in Admin 4K Video Queue!
@@ -800,6 +838,16 @@ export async function handlePropertyAndVideoRequest(
     const propId = decodeURIComponent(singleProviderPropMatch[1]);
     const durableProps = await loadDurableProperties(store);
     const idx = durableProps.findIndex((p) => p.id === propId);
+
+    if (req.method === 'GET') {
+      if (idx === -1) {
+        return jsonResponse({ error: 'Property not found' }, 404);
+      }
+      if (durableProps[idx].providerId !== authUser.id && !isAdminRole(authUser.role)) {
+        return jsonResponse({ error: 'Forbidden: You do not own this hostel listing' }, 403);
+      }
+      return jsonResponse({ property: toFrontendProperty(durableProps[idx]) }, 200);
+    }
 
     if (req.method === 'DELETE') {
       if (idx === -1) {

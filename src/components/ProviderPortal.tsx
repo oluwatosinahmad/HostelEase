@@ -57,7 +57,11 @@ import {
   ThumbsUp,
   MoreVertical,
   Wrench,
-  ChevronRight
+  ChevronRight,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  WifiOff
 } from 'lucide-react';
 import { Area, Property, VerificationDocument, PriceHistoryItem, ConversationItem, ConversationDetail, MessageItem } from '../types/hostelEase';
 import { DEFAULT_PROPERTIES } from '../services/offlineFallback';
@@ -78,6 +82,16 @@ import { formatPresence } from '../utils/presence';
 import { safeStorage } from '../utils/safeStorage';
 import { ChatImageModal } from './ChatImageModal';
 import { playMessageNotificationSound } from '../utils/sound';
+import {
+  StoredHostelDraft,
+  listAgentDrafts,
+  getAgentDraft,
+  deleteAgentDraft,
+  deleteAgentDraftByServerPropertyId,
+  migrateLegacyAutosaveIfGenuine,
+  getDraftSyncMessage
+} from '../utils/draftStorage';
+import { syncLocalDraftToServer, syncAllPendingAgentDrafts } from '../utils/draftSync';
 
 interface ProviderPortalProps {
   areas: Area[];
@@ -140,7 +154,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
     }
   };
 
-  // Active Tab (Automatically resumes Hostel Creation Wizard if Agent refreshed mid-upload!)
+  // Active Tab (Only starts on dashboard unless explicit URL ?tab= is provided; genuine mid-edit wizard resume happens asynchronously after verifying IndexedDB draft)
   const [activeTab, setActiveTab] = useState<
     'dashboard' | 'listings' | 'drafts' | 'videos' | 'rooms' | 'availability' | 'bookings' | 'move_ins' | 'inspections' | 'financials' | 'messages' | 'performance' | 'profile_team' | 'wizard' | 'maintenance'
   >(() => {
@@ -155,13 +169,6 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
       if (tabParam === 'drafts') return 'drafts';
       if (tabParam === 'maintenance') return 'maintenance';
       if (tabParam === 'wizard') return 'wizard';
-      try {
-        const storedUser = safeStorage.getJSON<any>('hostel_ease_user', null);
-        if (storedUser?.id && safeStorage.getItem(`hostel_ease_wizard_open_${storedUser.id}`) === '1') {
-          const savedDraft = safeStorage.getJSON<any>(`hostel_ease_wizard_autosave_${storedUser.id}`, null);
-          if (savedDraft) return 'wizard';
-        }
-      } catch {}
     }
     return 'dashboard';
   });
@@ -369,6 +376,9 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
   // Modals & Sub-states
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [editingProperty, setEditingProperty] = useState<any | null>(null);
+  const [editingDraft, setEditingDraft] = useState<StoredHostelDraft | null>(null);
+  const [isPortalOnline, setIsPortalOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [syncingDraftId, setSyncingDraftId] = useState<string | null>(null);
   const [hostelToDelete, setHostelToDelete] = useState<any | null>(null);
   const [deletingHostel, setDeletingHostel] = useState<boolean>(false);
   const [videoToDelete, setVideoToDelete] = useState<any | null>(null);
@@ -973,75 +983,233 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
   const publishedHostels = properties.filter(p => p?.verificationStatus !== 'DRAFT');
   const serverDraftHostels = properties.filter(p => p?.verificationStatus === 'DRAFT');
 
-  // Also surface any offline / auto-saved wizard draft directly inside "My Hostel Drafts"
-  const [offlineAutosavedDraft, setOfflineAutosavedDraft] = useState<any | null>(null);
-  const refreshOfflineAutosavedDraft = () => {
-    if (!user?.id) {
-      setOfflineAutosavedDraft(null);
+  // Per-agent IndexedDB drafts (strictly isolated to authenticated user.id; never empty/demo/shared)
+  const [localDrafts, setLocalDrafts] = useState<StoredHostelDraft[]>([]);
+
+  const refreshLocalDrafts = async (targetUserId?: string) => {
+    const uid = targetUserId || user?.id;
+    if (!uid) {
+      setLocalDrafts([]);
       return;
     }
     try {
-      const raw = safeStorage.getJSON<any>(`hostel_ease_wizard_autosave_${user.id}`, null);
-      if (raw && (raw.title?.trim() || raw.address?.trim() || raw.description?.trim() || raw.currentStep > 1)) {
-        const alreadyInServer = raw.editingPropertyId && serverDraftHostels.some(d => d.id === raw.editingPropertyId);
-        if (!alreadyInServer) {
-          setOfflineAutosavedDraft({
-            id: raw.editingPropertyId || `offline-draft-${user.id}`,
-            isOfflineAutoDraft: true,
-            title: raw.title?.trim() || 'Untitled Hostel (Auto-Saved Offline Draft)',
-            address: raw.address || raw.customLocationName || raw.closestStandingArea || 'Location in progress',
-            verificationStatus: 'DRAFT',
-            completenessScore: raw.completenessScore ?? Math.min(90, Math.max(15, (raw.currentStep || 1) * 10)),
-            coverImage: raw.mediaList?.[0]?.url || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=600&q=80',
-            rentAmount: Number(raw.rentAmount) || 0,
-            priceSummary: { rentAmount: Number(raw.rentAmount) || 0 },
-            createdAt: raw.savedAt || new Date().toISOString(),
-            savedStep: raw.currentStep || 1,
-            rawDraft: raw
-          });
-          return;
-        }
-      }
-    } catch {}
-    setOfflineAutosavedDraft(null);
+      await migrateLegacyAutosaveIfGenuine(uid);
+      const list = await listAgentDrafts(uid);
+      setLocalDrafts(list);
+    } catch {
+      setLocalDrafts([]);
+    }
   };
 
+  // Track online/offline transitions and auto-sync pending local drafts when connectivity returns
   useEffect(() => {
-    refreshOfflineAutosavedDraft();
-    const onDraftChanged = () => refreshOfflineAutosavedDraft();
-    window.addEventListener('hostel_ease_wizard_draft_updated', onDraftChanged);
-    return () => window.removeEventListener('hostel_ease_wizard_draft_updated', onDraftChanged);
-  }, [user?.id, properties.length, activeTab]);
+    const handleOnline = () => {
+      setIsPortalOnline(true);
+      if (user?.id) {
+        syncAllPendingAgentDrafts(user.id).then(({ syncedCount }) => {
+          refreshLocalDrafts(user.id);
+          if (syncedCount > 0) {
+            fetchAllProviderData(selectedPropertyId);
+            onShowToast(`Connection restored — ${syncedCount} hostel draft${syncedCount > 1 ? 's' : ''} synchronized.`, 'success');
+          }
+        }).catch(() => {});
+      }
+    };
+    const handleOffline = () => {
+      setIsPortalOnline(false);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [user?.id, selectedPropertyId]);
 
-  // Persist active wizard open flag so a page refresh or network drop restores the exact step
+  // Load IndexedDB drafts for authenticated Agent and resume mid-edit wizard ONLY if a genuine draft exists
   useEffect(() => {
-    if (!user?.id) return;
-    if (activeTab === 'wizard') {
-      safeStorage.setItem(`hostel_ease_wizard_open_${user.id}`, '1');
-    } else {
-      safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+    if (!user?.id) {
+      setLocalDrafts([]);
+      return;
     }
-  }, [activeTab, user?.id]);
+    let cancelled = false;
+    (async () => {
+      await migrateLegacyAutosaveIfGenuine(user.id);
+      const list = await listAgentDrafts(user.id);
+      if (cancelled) return;
+      setLocalDrafts(list);
 
-  const draftHostels = offlineAutosavedDraft
-    ? [offlineAutosavedDraft, ...serverDraftHostels]
-    : serverDraftHostels;
+      // Only auto-reopen wizard after refresh if a genuine draftId was actively open for this exact Agent
+      const openDraftId = safeStorage.getItem(`hostel_ease_wizard_open_${user.id}`);
+      if (openDraftId && activeTab === 'dashboard') {
+        const match = await getAgentDraft(user.id, openDraftId);
+        if (!cancelled && match) {
+          setEditingDraft(match);
+          setEditingProperty(null);
+          setActiveTab('wizard');
+        } else {
+          safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
+        }
+      }
+
+      // Auto-sync any pending local drafts in the background when online
+      if (navigator.onLine && list.some(d => d.syncStatus !== 'SYNCED')) {
+        syncAllPendingAgentDrafts(user.id).then(({ syncedCount }) => {
+          if (!cancelled) {
+            refreshLocalDrafts(user.id);
+            if (syncedCount > 0) fetchAllProviderData(selectedPropertyId);
+          }
+        }).catch(() => {});
+      }
+    })();
+
+    const onDraftChanged = (e: any) => {
+      const changedAgentId = e?.detail?.agentId;
+      if (!changedAgentId || changedAgentId === user.id) {
+        refreshLocalDrafts(user.id);
+      }
+    };
+    window.addEventListener('hostel_ease_wizard_draft_updated', onDraftChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('hostel_ease_wizard_draft_updated', onDraftChanged);
+    };
+  }, [user?.id]);
+
+  // Prune any local IndexedDB draft whose serverPropertyId has already been submitted & moved to publishedHostels
+  useEffect(() => {
+    if (!user?.id || publishedHostels.length === 0 || localDrafts.length === 0) return;
+    const submittedIds = new Set(publishedHostels.map(p => p.id));
+    const submittedClientDraftIds = new Set(
+      publishedHostels.map((p: any) => p.clientDraftId).filter(Boolean)
+    );
+    const stale = localDrafts.filter(
+      d => (d.serverPropertyId && submittedIds.has(d.serverPropertyId)) || submittedClientDraftIds.has(d.draftId)
+    );
+    if (stale.length > 0) {
+      Promise.all(stale.map(d => deleteAgentDraft(user.id, d.draftId)))
+        .then(() => refreshLocalDrafts(user.id))
+        .catch(() => {});
+    }
+  }, [user?.id, properties.length, localDrafts.length]);
+
+  // Merge and deduplicate per-agent IndexedDB drafts + server DRAFT records (never duplicates!)
+  const draftHostels = (() => {
+    const merged: any[] = [];
+    const matchedServerIds = new Set<string>();
+    const submittedIds = new Set(publishedHostels.map(p => p.id));
+    const submittedClientDraftIds = new Set(
+      publishedHostels.map((p: any) => p.clientDraftId).filter(Boolean)
+    );
+
+    for (const ld of localDrafts) {
+      if ((ld.serverPropertyId && submittedIds.has(ld.serverPropertyId)) || submittedClientDraftIds.has(ld.draftId)) {
+        continue;
+      }
+      const matchingServer = serverDraftHostels.find(
+        (s: any) =>
+          (ld.serverPropertyId && s.id === ld.serverPropertyId) ||
+          (s.clientDraftId && s.clientDraftId === ld.draftId)
+      );
+      if (matchingServer) {
+        matchedServerIds.add(matchingServer.id);
+      }
+      const pendingMediaCount =
+        (ld.mediaItems || []).filter(m => m.uploadStatus === 'PRESERVED_LOCAL').length +
+        (ld.fourKVideo?.uploadStatus === 'PRESERVED_LOCAL' ? 1 : 0);
+      const unrecoverableMediaCount =
+        (ld.mediaItems || []).filter(m => m.uploadStatus === 'UNRECOVERABLE').length +
+        (ld.fourKVideo?.uploadStatus === 'UNRECOVERABLE' ? 1 : 0);
+      const coverUrl =
+        ld.mediaItems?.find(m => m.isCover && m.url)?.url ||
+        ld.mediaItems?.find(m => m.url)?.url ||
+        matchingServer?.coverImage ||
+        'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=600&q=80';
+
+      merged.push({
+        id: matchingServer?.id || ld.serverPropertyId || ld.draftId,
+        draftId: ld.draftId,
+        serverPropertyId: matchingServer?.id || ld.serverPropertyId || null,
+        isLocalIndexedDraft: true,
+        syncStatus: matchingServer && ld.syncStatus === 'SYNCED' ? 'SYNCED' : ld.syncStatus,
+        pendingMediaCount,
+        unrecoverableMediaCount,
+        title: ld.title?.trim() || matchingServer?.title || 'Untitled Hostel Draft',
+        address: ld.address || ld.customLocationName || ld.closestStandingArea || matchingServer?.address || 'Location in progress',
+        verificationStatus: 'DRAFT',
+        completenessScore: ld.completenessScore ?? matchingServer?.completenessScore ?? 25,
+        coverImage: coverUrl,
+        rentAmount: Number(ld.pricing?.rentAmount || ld.rentAmount || matchingServer?.rentAmount || 0),
+        priceSummary: { rentAmount: Number(ld.pricing?.rentAmount || ld.rentAmount || matchingServer?.rentAmount || 0) },
+        createdAt: ld.updatedAt || ld.savedAt || matchingServer?.createdAt || new Date().toISOString(),
+        savedStep: ld.currentStep || 1,
+        localDraftRecord: ld,
+        serverRecord: matchingServer || null
+      });
+    }
+
+    for (const sd of serverDraftHostels) {
+      if (matchedServerIds.has(sd.id)) continue;
+      merged.push({
+        ...sd,
+        isLocalIndexedDraft: false,
+        syncStatus: 'SYNCED',
+        pendingMediaCount: 0,
+        unrecoverableMediaCount: 0
+      });
+    }
+
+    return merged;
+  })();
+
+  const handleManualSyncDraft = async (draftItem: any) => {
+    if (!user?.id || !draftItem?.localDraftRecord) return;
+    if (!navigator.onLine) {
+      onShowToast("You're offline. Your changes are saved on this device.", 'info');
+      return;
+    }
+    setSyncingDraftId(draftItem.draftId || draftItem.id);
+    try {
+      const res = await syncLocalDraftToServer(user.id, draftItem.localDraftRecord);
+      await refreshLocalDrafts(user.id);
+      if (res.synced) {
+        fetchAllProviderData(selectedPropertyId);
+        onShowToast('Draft saved.', 'success');
+      } else {
+        onShowToast('Your draft is saved locally and waiting to sync.', 'info');
+      }
+    } finally {
+      setSyncingDraftId(null);
+    }
+  };
 
   const handleConfirmDeleteHostel = async () => {
     if (!hostelToDelete) return;
     setDeletingHostel(true);
     try {
-      if ((hostelToDelete as any).isOfflineAutoDraft && user?.id) {
-        safeStorage.removeItem(`hostel_ease_wizard_autosave_${user.id}`);
+      const localDraftId = (hostelToDelete as any).draftId;
+      const serverPropId = (hostelToDelete as any).serverPropertyId || (!(hostelToDelete as any).isLocalIndexedDraft ? hostelToDelete.id : null);
+
+      if (localDraftId && user?.id) {
+        await deleteAgentDraft(user.id, localDraftId);
         safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
-        setOfflineAutosavedDraft(null);
-        onShowToast('Offline auto-saved draft deleted', 'success');
-        setHostelToDelete(null);
-        return;
       }
-      await api.provider.deleteListing(hostelToDelete.id);
+      if (serverPropId) {
+        try {
+          await api.provider.deleteListing(serverPropId);
+        } catch (err: any) {
+          // If it only existed locally or was already removed on server, ignore 404
+          if (err?.status !== 404 && !(hostelToDelete as any).isLocalIndexedDraft) {
+            throw err;
+          }
+        }
+        if (user?.id) {
+          await deleteAgentDraftByServerPropertyId(user.id, serverPropId);
+        }
+      }
       onShowToast(hostelToDelete.verificationStatus === 'DRAFT' ? 'Hostel draft permanently deleted' : 'Hostel listing permanently deleted', 'success');
       setHostelToDelete(null);
+      await refreshLocalDrafts(user?.id);
       fetchAllProviderData(selectedPropertyId);
     } catch (err: any) {
       console.error('Failed to delete hostel:', err);
@@ -1087,6 +1255,9 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
     setTeamMembers([]);
     setAuditLogs([]);
     setSelectedRoomPropertyId('');
+    setLocalDrafts([]);
+    setEditingDraft(null);
+    setEditingProperty(null);
   };
 
   useEffect(() => {
@@ -1519,6 +1690,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
               <button
                 onClick={() => {
                   setEditingProperty(null);
+                  setEditingDraft(null);
                   setActiveTab('wizard');
                 }}
                 className="px-2.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold rounded-xl shadow-xs flex items-center gap-1 transition-all cursor-pointer"
@@ -1627,6 +1799,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
             <button
               onClick={() => {
                 setEditingProperty(null);
+                setEditingDraft(null);
                 setActiveTab('wizard');
               }}
               className="shrink-0 whitespace-nowrap px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
@@ -1671,7 +1844,9 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
         {[
           { id: 'dashboard', label: 'Overview', icon: Building2 },
           { id: 'listings', label: `My Hostels (${publishedHostels.length})`, icon: Building2 },
-          { id: 'drafts', label: `Drafts (${draftHostels.length})`, icon: FileText },
+          ...(draftHostels.length > 0 || activeTab === 'drafts'
+            ? [{ id: 'drafts', label: `My Hostel Drafts (${draftHostels.length})`, icon: FileText }]
+            : []),
           { id: 'videos', label: `4K Videos (${videoStats.total})`, icon: Video },
           { id: 'wizard', label: '+ Add Hostel', icon: PlusCircle, highlight: true },
           { id: 'ai', label: 'Ask AI Bot', icon: Sparkles, highlight: true },
@@ -1698,6 +1873,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                 }
                 if (tab.id === 'wizard') {
                   setEditingProperty(null);
+                  setEditingDraft(null);
                 }
                 setActiveTab(tab.id as any);
               }}
@@ -1744,7 +1920,9 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                 { id: 'dashboard', label: 'Overview', icon: Building2 },
                 { id: 'messages', label: 'Student Inquiries', count: conversations.reduce((sum, c) => sum + (c.unreadCount || 0), 0) || stats?.unreadMessages || 0, badgeColor: 'bg-rose-600 text-white', icon: Send },
                 { id: 'listings', label: 'My Hostels', count: publishedHostels.length, icon: Building2 },
-                { id: 'drafts', label: 'My Hostel Drafts', count: draftHostels.length, badgeColor: 'bg-amber-500 text-white', icon: FileText },
+                ...(draftHostels.length > 0 || activeTab === 'drafts'
+                  ? [{ id: 'drafts', label: 'My Hostel Drafts', count: draftHostels.length, badgeColor: 'bg-amber-500 text-white', icon: FileText }]
+                  : []),
                 { id: 'videos', label: '4K Videos', count: videoStats.total, badgeColor: videoStats.pending > 0 ? 'bg-amber-500 text-white' : undefined, icon: Video },
                 { id: 'rooms', label: 'Rooms & Bedspaces', count: stats?.totalCapacity, icon: Layers },
                 { id: 'availability', label: 'Availability & Calendar', icon: CalendarIcon }
@@ -2006,6 +2184,49 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
               </div>
             )}
 
+            {/* Unfinished Hostel Drafts Recovery Notice (ONLY shown when genuine unfinished drafts exist) */}
+            {draftHostels.length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+                <div className="flex items-start gap-3">
+                  <div className="p-2 bg-amber-100 text-amber-700 rounded-xl shrink-0">
+                    {!isPortalOnline ? <WifiOff className="w-4 h-4" /> : <FileText className="w-4 h-4" />}
+                  </div>
+                  <div className="text-xs space-y-0.5">
+                    <h4 className="font-bold text-amber-950">
+                      My Hostel Draft{draftHostels.length > 1 ? `s (${draftHostels.length})` : ''} — Unfinished Listing Ready to Resume
+                    </h4>
+                    <p className="text-amber-800">
+                      {getDraftSyncMessage(draftHostels[0]?.syncStatus || 'LOCAL_ONLY', isPortalOnline)}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => {
+                      const d = draftHostels[0];
+                      if (d?.localDraftRecord) {
+                        setEditingDraft(d.localDraftRecord);
+                        setEditingProperty(d.serverRecord || null);
+                      } else {
+                        setEditingDraft(null);
+                        setEditingProperty(d);
+                      }
+                      setActiveTab('wizard');
+                    }}
+                    className="px-3.5 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl shadow-xs cursor-pointer transition-colors"
+                  >
+                    Resume Draft
+                  </button>
+                  <button
+                    onClick={() => setActiveTab('drafts')}
+                    className="px-3 py-2 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-xs font-bold rounded-xl cursor-pointer transition-colors"
+                  >
+                    View All ({draftHostels.length})
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Quick Properties Overview & Bedspace Grid */}
             <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-xs">
               <div className="flex items-center justify-between mb-4">
@@ -2029,7 +2250,11 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                     Add your first hostel listing to start receiving student inspection requests and bookings.
                   </p>
                   <button
-                    onClick={() => setActiveTab('wizard')}
+                    onClick={() => {
+                      setEditingProperty(null);
+                      setEditingDraft(null);
+                      setActiveTab('wizard');
+                    }}
                     className="mt-4 px-4 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl shadow-xs"
                   >
                     + Add Your Hostel
@@ -2185,6 +2410,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
               <button
                 onClick={() => {
                   setEditingProperty(null);
+                  setEditingDraft(null);
                   setActiveTab('wizard');
                 }}
                 className="px-4 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl shadow-xs flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
@@ -2241,6 +2467,7 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                 <button
                   onClick={() => {
                     setEditingProperty(null);
+                    setEditingDraft(null);
                     setActiveTab('wizard');
                   }}
                   className="px-5 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl shadow-xs inline-flex items-center gap-2 cursor-pointer transition-colors"
@@ -2478,12 +2705,13 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                 <button
                   onClick={() => {
                     setEditingProperty(null);
+                    setEditingDraft(null);
                     setActiveTab('wizard');
                   }}
                   className="px-4 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl shadow-xs flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
                 >
                   <PlusCircle className="w-4 h-4" />
-                  Start New Draft
+                  Add New Hostel
                 </button>
               </div>
 
@@ -2512,12 +2740,13 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                   <button
                     onClick={() => {
                       setEditingProperty(null);
+                      setEditingDraft(null);
                       setActiveTab('wizard');
                     }}
                     className="px-5 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold rounded-xl shadow-xs inline-flex items-center gap-2 cursor-pointer transition-colors"
                   >
                     <PlusCircle className="w-4 h-4" />
-                    <span>+ Start New Hostel Draft</span>
+                    <span>+ Add New Hostel</span>
                   </button>
                 </div>
               ) : (
@@ -2549,15 +2778,53 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                             </p>
                           </div>
 
-                          <div className="p-3 bg-gray-50 rounded-xl space-y-1 text-xs">
-                            <div className="flex justify-between">
+                          <div className="p-3 bg-gray-50 rounded-xl space-y-1.5 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-gray-500">Status:</span>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${
+                                  draft?.syncStatus === 'SYNCED'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : !isPortalOnline || draft?.syncStatus === 'LOCAL_ONLY'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-blue-100 text-blue-800'
+                                }`}
+                              >
+                                {draft?.syncStatus === 'SYNCED' ? (
+                                  <Cloud className="w-3 h-3" />
+                                ) : (
+                                  <CloudOff className="w-3 h-3" />
+                                )}
+                                <span>
+                                  {draft?.syncStatus === 'SYNCED'
+                                    ? 'Draft saved.'
+                                    : !isPortalOnline || draft?.syncStatus === 'LOCAL_ONLY'
+                                    ? 'Saved on this device'
+                                    : 'Waiting to sync'}
+                                </span>
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-gray-500 leading-tight">
+                              {getDraftSyncMessage(draft?.syncStatus || 'LOCAL_ONLY', isPortalOnline)}
+                            </p>
+                            {Number(draft?.pendingMediaCount || 0) > 0 && (
+                              <p className="text-[10px] font-semibold text-amber-700">
+                                📎 {draft.pendingMediaCount} local media file{draft.pendingMediaCount > 1 ? 's' : ''} preserved on device (pending upload)
+                              </p>
+                            )}
+                            {Number(draft?.unrecoverableMediaCount || 0) > 0 && (
+                              <p className="text-[10px] font-semibold text-rose-600">
+                                ⚠️ {draft.unrecoverableMediaCount} media file{draft.unrecoverableMediaCount > 1 ? 's' : ''} need re-selection before submission
+                              </p>
+                            )}
+                            <div className="flex justify-between pt-1 border-t border-gray-200/60">
                               <span className="text-gray-500">Rent:</span>
                               <span className="font-bold text-gray-900">{formatNaira(draft?.priceSummary?.rentAmount || draft?.rentAmount || 0)}</span>
                             </div>
                             <div className="flex justify-between">
                               <span className="text-gray-500">Saved:</span>
                               <span className="text-gray-700 font-medium">
-                                {draft?.createdAt ? new Date(draft.createdAt).toLocaleDateString() : 'Recently'}
+                                {draft?.createdAt ? new Date(draft.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Recently'}
                               </span>
                             </div>
                           </div>
@@ -2577,12 +2844,14 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                         </div>
                       </div>
 
-                      <div className="p-4 pt-0 border-t border-gray-100 pt-3 flex items-center gap-2">
+                      <div className="p-4 pt-3 border-t border-gray-100 flex items-center gap-2">
                         <button
                           onClick={() => {
-                            if ((draft as any)?.isOfflineAutoDraft) {
-                              setEditingProperty(null);
+                            if (draft?.localDraftRecord) {
+                              setEditingDraft(draft.localDraftRecord);
+                              setEditingProperty(draft.serverRecord || null);
                             } else {
+                              setEditingDraft(null);
                               setEditingProperty(draft);
                             }
                             setActiveTab('wizard');
@@ -2591,11 +2860,22 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                           <span>
-                            {(draft as any)?.isOfflineAutoDraft && (draft as any)?.savedStep
-                              ? `Resume Step ${(draft as any).savedStep}`
+                            {draft?.savedStep && draft.savedStep > 1
+                              ? `Resume Step ${draft.savedStep}`
                               : 'Continue Editing'}
                           </span>
                         </button>
+
+                        {draft?.localDraftRecord && draft?.syncStatus !== 'SYNCED' && isPortalOnline && (
+                          <button
+                            onClick={() => handleManualSyncDraft(draft)}
+                            disabled={syncingDraftId === (draft.draftId || draft.id)}
+                            className="p-2 border border-amber-300 hover:bg-amber-50 text-amber-700 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                            title="Sync Draft to Server"
+                          >
+                            <RefreshCw className={`w-4 h-4 ${syncingDraftId === (draft.draftId || draft.id) ? 'animate-spin' : ''}`} />
+                          </button>
+                        )}
 
                         <button
                           onClick={() => setHostelToDelete(draft)}
@@ -4510,19 +4790,21 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
         {/* TAB: WIZARD */}
         {activeTab === 'wizard' && (
           <HostelCreationWizard
+            key={`wizard-${editingDraft?.draftId || editingProperty?.id || 'fresh'}`}
             areas={areas}
             editingProperty={editingProperty}
+            editingDraft={editingDraft}
             onComplete={(wasDraft?: boolean) => {
               if (user?.id) {
                 safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
-                safeStorage.removeItem(`hostel_ease_wizard_autosave_${user.id}`);
               }
               setSelectedPropertyId('all');
               setEditingProperty(null);
+              setEditingDraft(null);
               setActiveTab(wasDraft ? 'drafts' : 'listings');
               fetchAllProviderData('all');
               fetchProviderVideos();
-              refreshOfflineAutosavedDraft();
+              refreshLocalDrafts(user?.id);
               window.dispatchEvent(new CustomEvent('hostel_ease_properties_updated'));
             }}
             onCancel={() => {
@@ -4530,8 +4812,9 @@ export const ProviderPortal: React.FC<ProviderPortalProps> = ({
                 safeStorage.removeItem(`hostel_ease_wizard_open_${user.id}`);
               }
               setEditingProperty(null);
-              refreshOfflineAutosavedDraft();
-              setActiveTab('listings');
+              setEditingDraft(null);
+              refreshLocalDrafts(user?.id);
+              setActiveTab('dashboard');
             }}
             onShowToast={onShowToast}
           />
