@@ -201,6 +201,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [hostelsList, setHostelsList] = useState<AdminHostelItem[]>([]);
   const [hostelFilter, setHostelFilter] = useState<string>('all');
   const [hostelAreaFilter, setHostelAreaFilter] = useState<string>('all');
+  const [hostelSearchQuery, setHostelSearchQuery] = useState<string>('');
+  const [debouncedHostelSearch, setDebouncedHostelSearch] = useState<string>('');
+  const [hostelPage, setHostelPage] = useState<number>(1);
+  const HOSTELS_PER_PAGE = 9;
+  const [hostelQueueCounts, setHostelQueueCounts] = useState<{ total: number; pending: number; approved: number; rejected: number; moreInfo: number }>({
+    total: 0, pending: 0, approved: 0, rejected: 0, moreInfo: 0
+  });
+  const [hostelsLoading, setHostelsLoading] = useState<boolean>(false);
+  const [hostelsError, setHostelsError] = useState<string | null>(null);
+  const hostelReqSeqRef = React.useRef<number>(0);
 
   const [reportsList, setReportsList] = useState<any[]>([]);
   const [reportStatusFilter, setReportStatusFilter] = useState<string>('all');
@@ -231,6 +241,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   // 4K Video Verification Queue State
   const [videosList, setVideosList] = useState<any[]>([]);
   const [videoFilter, setVideoFilter] = useState<string>('all');
+  const [videoSearchQuery, setVideoSearchQuery] = useState<string>('');
+  const [debouncedVideoSearch, setDebouncedVideoSearch] = useState<string>('');
+  const [videoPage, setVideoPage] = useState<number>(1);
+  const VIDEOS_PER_PAGE = 9;
+  const [videoQueueCounts, setVideoQueueCounts] = useState<{ total: number; pending: number; verified: number; rejected: number }>({
+    total: 0, pending: 0, verified: 0, rejected: 0
+  });
+  const [videosLoading, setVideosLoading] = useState<boolean>(false);
+  const [videosError, setVideosError] = useState<string | null>(null);
+  const videoReqSeqRef = React.useRef<number>(0);
+  const [isAdminOnline, setIsAdminOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [selectedVideoForReview, setSelectedVideoForReview] = useState<any | null>(null);
   const [videoReviewNotes, setVideoReviewNotes] = useState<string>('');
   const [submittingVideoReview, setSubmittingVideoReview] = useState<boolean>(false);
@@ -352,6 +373,100 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   };
 
+  // Dedicated, Concurrency-Safe Hostel Verification Queue Loader
+  const fetchAdminHostels = async (
+    opts?: { silent?: boolean; search?: string; status?: string; areaId?: string }
+  ) => {
+    const seq = ++hostelReqSeqRef.current;
+    const searchVal = opts?.search !== undefined ? opts.search : debouncedHostelSearch;
+    const statusVal = opts?.status !== undefined ? opts.status : hostelFilter;
+    const areaVal = opts?.areaId !== undefined ? opts.areaId : hostelAreaFilter;
+    if (!opts?.silent) setHostelsLoading(true);
+    setHostelsError(null);
+    try {
+      const res = await api.admin.getHostels(searchVal, statusVal, areaVal);
+      if (seq !== hostelReqSeqRef.current) return; // Discard stale out-of-order response
+      const list = Array.isArray(res?.hostels) ? res.hostels : [];
+      setHostelsList(list);
+      if (res?.counts) {
+        const c = {
+          total: Number(res.counts.total) || 0,
+          pending: Number(res.counts.pending) || 0,
+          approved: Number(res.counts.approved) || 0,
+          rejected: Number(res.counts.rejected) || 0,
+          moreInfo: Number(res.counts.moreInfo) || 0
+        };
+        setHostelQueueCounts(c);
+        setDashboardData(prev => ({
+          ...prev,
+          stats: {
+            ...prev.stats,
+            totalHostels: c.total,
+            pendingHostels: c.pending
+          }
+        }));
+      } else if (!searchVal.trim() && statusVal === 'all' && areaVal === 'all') {
+        const c = {
+          total: list.length,
+          pending: list.filter(h => h.verificationStatus === 'PENDING_REVIEW').length,
+          approved: list.filter(h => h.verificationStatus === 'APPROVED').length,
+          rejected: list.filter(h => h.verificationStatus === 'REJECTED').length,
+          moreInfo: list.filter(h => h.verificationStatus === 'MORE_INFO_REQUIRED').length
+        };
+        setHostelQueueCounts(c);
+      }
+    } catch (err: any) {
+      if (seq !== hostelReqSeqRef.current) return;
+      console.error('[AdminPortal] Failed to load Hostel Verification Queue:', err);
+      setHostelsError(err?.message || 'Unable to load hostels right now. Please retry.');
+    } finally {
+      if (seq === hostelReqSeqRef.current && !opts?.silent) {
+        setHostelsLoading(false);
+      }
+    }
+  };
+
+  // Dedicated, Concurrency-Safe 4K Video Queue Loader
+  const fetchAdminVideos = async (
+    opts?: { silent?: boolean; search?: string; status?: string }
+  ) => {
+    const seq = ++videoReqSeqRef.current;
+    const searchVal = opts?.search !== undefined ? opts.search : debouncedVideoSearch;
+    const statusVal = opts?.status !== undefined ? opts.status : videoFilter;
+    if (!opts?.silent) setVideosLoading(true);
+    setVideosError(null);
+    try {
+      const apiStatus = statusVal === 'APPROVED' ? 'VERIFIED' : statusVal;
+      const res = await api.admin.getVideos(apiStatus, searchVal);
+      if (seq !== videoReqSeqRef.current) return; // Discard stale out-of-order response
+      const list = Array.isArray(res?.videos) ? res.videos : [];
+      setVideosList(list);
+      if (res?.counts) {
+        setVideoQueueCounts({
+          total: Number(res.counts.total) || 0,
+          pending: Number(res.counts.pending) || 0,
+          verified: Number(res.counts.verified) || 0,
+          rejected: Number(res.counts.rejected) || 0
+        });
+      } else if (!searchVal.trim() && statusVal === 'all') {
+        setVideoQueueCounts({
+          total: list.length,
+          pending: list.filter((v: any) => v.status === 'PENDING').length,
+          verified: list.filter((v: any) => v.status === 'VERIFIED').length,
+          rejected: list.filter((v: any) => v.status === 'REJECTED').length
+        });
+      }
+    } catch (err: any) {
+      if (seq !== videoReqSeqRef.current) return;
+      console.error('[AdminPortal] Failed to load 4K Video Queue:', err);
+      setVideosError(err?.message || 'Unable to load 4K videos right now. Please retry.');
+    } finally {
+      if (seq === videoReqSeqRef.current && !opts?.silent) {
+        setVideosLoading(false);
+      }
+    }
+  };
+
   // Load Main Admin Data with Progressive Multi-Phase Streaming
   const fetchAllAdminData = async () => {
     // Only block screen if no dashboard data exists at all
@@ -384,7 +499,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       Promise.allSettled([
         fetchUserDirectory(),
         api.admin.getProviders(providerFilter).then(res => setProvidersList(res?.providers || [])),
-        api.admin.getHostels(undefined, hostelFilter, hostelAreaFilter).then(res => setHostelsList(res?.hostels || [])),
+        fetchAdminHostels({ silent: true }),
         api.admin.getReports(reportStatusFilter).then(res => setReportsList(res?.reports || [])),
         api.admin.getReviews(reviewStatusFilter).then(res => setReviewsList(res?.reviews || [])),
         api.admin.getBookings(bookingStatusFilter).then(res => setBookingsList(res?.bookings || [])),
@@ -394,7 +509,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         api.admin.getAuditLogs().then(res => setAuditLogs(res?.logs || [])),
         api.ai.getAdminStats().then(res => { if (res) setAiStats(res); }),
         api.disputes.adminList({ status: disputeStatusFilter }).then(res => setDisputesList(res?.disputes || [])),
-        api.admin.getVideos().then(res => setVideosList(res?.videos || [])),
+        fetchAdminVideos({ silent: true }),
         api.admin.getReconciliation().then(r => setReconciliationData(r))
       ]).catch(() => {});
     } catch (err) {
@@ -422,9 +537,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         );
         setSelectedVideoForReview(null);
         setVideoReviewNotes('');
-        const vRes = await api.admin.getVideos().catch(() => ({ videos: [] }));
-        setVideosList(vRes?.videos || []);
-        fetchAllAdminData();
+        await Promise.all([
+          fetchAdminVideos({ silent: true }),
+          fetchAdminHostels({ silent: true })
+        ]);
       }
     } catch (err: any) {
       onShowToast(err.message || 'Failed to update video verification status', 'error');
@@ -433,9 +549,87 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   };
 
+  // Debounce search queries cleanly (250ms) and reset pagination to Page 1
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedHostelSearch(hostelSearchQuery.trim());
+      setHostelPage(1);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [hostelSearchQuery]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedVideoSearch(videoSearchQuery.trim());
+      setVideoPage(1);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [videoSearchQuery]);
+
+  useEffect(() => {
+    setHostelPage(1);
+    fetchAdminHostels();
+  }, [debouncedHostelSearch, hostelFilter, hostelAreaFilter]);
+
+  useEffect(() => {
+    setVideoPage(1);
+    fetchAdminVideos();
+  }, [debouncedVideoSearch, videoFilter]);
+
   useEffect(() => {
     fetchAllAdminData();
-  }, [userRoleFilter, userStatusFilter, providerFilter, hostelFilter, hostelAreaFilter, reportStatusFilter, reviewStatusFilter, bookingStatusFilter, ticketStatusFilter]);
+  }, [userRoleFilter, userStatusFilter, providerFilter, reportStatusFilter, reviewStatusFilter, bookingStatusFilter, ticketStatusFilter]);
+
+  // Real-time cross-device auto-refresh for 4K Videos & Hostel Verification Queues
+  // Properly cleaned up to prevent duplicate timers, memory leaks, or double counts!
+  useEffect(() => {
+    let active = true;
+    const refreshQueuesSilently = () => {
+      if (!active) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      fetchAdminHostels({ silent: true });
+      fetchAdminVideos({ silent: true });
+    };
+
+    // Poll every 5 seconds while tab is visible and online for automatic cross-device updates
+    const intervalId = window.setInterval(refreshQueuesSilently, 5000);
+
+    const handleOnline = () => {
+      setIsAdminOnline(true);
+      refreshQueuesSilently();
+      if (activeTab === 'users') fetchUserDirectory(true);
+    };
+    const handleOffline = () => {
+      setIsAdminOnline(false);
+    };
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        refreshQueuesSilently();
+      }
+    };
+    const handleLocalQueueEvent = () => {
+      refreshQueuesSilently();
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('hostel_ease_properties_updated', handleLocalQueueEvent);
+    window.addEventListener('hostel_ease_video_updated', handleLocalQueueEvent);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('hostel_ease_properties_updated', handleLocalQueueEvent);
+      window.removeEventListener('hostel_ease_video_updated', handleLocalQueueEvent);
+    };
+  }, [debouncedHostelSearch, hostelFilter, hostelAreaFilter, debouncedVideoSearch, videoFilter, activeTab]);
 
   // Reset directory pagination whenever search or filters change
   useEffect(() => {
@@ -600,6 +794,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       onShowToast(`Hostel verification decision applied: ${reviewDecision}`, 'success');
       setSelectedHostelForReview(null);
       setVerificationNotes('');
+      await Promise.all([
+        fetchAdminHostels({ silent: true }),
+        fetchAdminVideos({ silent: true })
+      ]);
       fetchAllAdminData();
     } catch (err: any) {
       onShowToast(err.message || 'Failed to apply verification review', 'error');
@@ -897,8 +1095,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           { id: 'operations', label: 'Live Ops', icon: Activity },
           { id: 'overview', label: 'Overview', icon: TrendingUp },
           { id: 'hostels', label: 'Hostels', icon: Layers },
-          { id: 'verification', label: 'Verify', icon: ShieldCheck },
-          { id: 'video_verification', label: `4K Videos${videosList.filter(v => v.status === 'PENDING' || !v.isVerified).length > 0 ? ` (${videosList.filter(v => v.status === 'PENDING' || !v.isVerified).length})` : ''}`, icon: Video },
+          { id: 'verification', label: `Verify${hostelQueueCounts.pending > 0 ? ` (${hostelQueueCounts.pending})` : ''}`, icon: ShieldCheck },
+          { id: 'video_verification', label: `4K Videos${videoQueueCounts.total > 0 ? ` (${videoQueueCounts.total})` : ''}`, icon: Video },
           { id: 'users', label: 'Users', icon: Users },
           { id: 'bookings', label: 'Bookings', icon: Calendar },
           { id: 'disputes', label: 'Disputes', icon: ShieldAlert },
@@ -934,12 +1132,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               items: [
                 { id: 'operations', label: 'Phase 15 Operations', icon: Activity, badge: 'Live Ops', badgeColor: 'bg-emerald-500/20 text-emerald-300' },
                 { id: 'overview', label: 'Command Overview', icon: TrendingUp, badge: null },
-                { id: 'hostels', label: 'Hostel Listings', icon: Layers, badge: dashboardData?.stats?.totalHostels ?? 0 },
+                { id: 'hostels', label: 'Hostel Listings', icon: Layers, badge: hostelQueueCounts.total || (dashboardData?.stats?.totalHostels ?? 0) },
                 { 
                   id: 'video_verification', 
-                  label: `4K Videos${videosList.filter(v => v.status === 'PENDING' || !v.isVerified).length > 0 ? ` (${videosList.filter(v => v.status === 'PENDING' || !v.isVerified).length})` : ''}`, 
+                  label: `4K Videos${videoQueueCounts.total > 0 ? ` (${videoQueueCounts.total})` : ''}`, 
                   icon: Video, 
-                  badge: videosList.filter(v => v.status === 'PENDING' || !v.isVerified).length > 0 ? `${videosList.filter(v => v.status === 'PENDING' || !v.isVerified).length} Pending` : null, 
+                  badge: videoQueueCounts.pending > 0 ? `${videoQueueCounts.pending} Pending` : null, 
                   badgeColor: 'bg-amber-500/20 text-amber-300' 
                 },
                 { id: 'users', label: 'User Directory', icon: Users, badge: dashboardData?.stats?.totalStudents ?? 0 },
@@ -950,8 +1148,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             {
               category: 'TRUST & SAFETY',
               items: [
-                { id: 'verification', label: 'Verification Center', icon: ShieldCheck, badge: dashboardData?.stats?.pendingHostels ?? 0, badgeColor: 'bg-amber-500/20 text-amber-300' },
-                { id: 'video_verification', label: '4K Video Tours Queue', icon: Video, badge: videosList.filter(v => v.status === 'PENDING' || !v.isVerified).length || null, badgeColor: 'bg-indigo-500/20 text-indigo-300' },
+                { id: 'verification', label: 'Verification Center', icon: ShieldCheck, badge: hostelQueueCounts.pending, badgeColor: 'bg-amber-500/20 text-amber-300' },
+                { id: 'video_verification', label: '4K Video Tours Queue', icon: Video, badge: videoQueueCounts.pending || null, badgeColor: 'bg-indigo-500/20 text-indigo-300' },
                 { id: 'disputes', label: 'Dispute Cases', icon: ShieldAlert, badge: (disputesList || []).filter(d => d.status === 'OPEN' || d.status === 'UNDER_REVIEW').length || null, badgeColor: 'bg-rose-500/20 text-rose-300' },
                 { id: 'reports', label: 'Safety & Reports', icon: AlertTriangle, badge: dashboardData?.stats?.openReports ?? 0, badgeColor: 'bg-rose-500/20 text-rose-300' },
                 { id: 'reviews', label: 'Review Moderation', icon: MessageSquareQuote, badge: null },
@@ -1869,6 +2067,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </div>
                 
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={hostelSearchQuery}
+                      onChange={(e) => setHostelSearchQuery(e.target.value)}
+                      placeholder="Search hostels, agents, areas..."
+                      className="bg-slate-900 border border-slate-700 focus:border-emerald-500 text-xs text-white placeholder:text-slate-400 rounded-lg pl-8 pr-7 py-1.5 w-48 sm:w-56 focus:outline-none"
+                    />
+                    {hostelSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setHostelSearchQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
                   <select
                     value={hostelAreaFilter}
                     onChange={(e) => setHostelAreaFilter(e.target.value)}
@@ -2011,61 +2229,145 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           )}
 
           {/* TAB 5: VERIFICATION CENTER (TRUST & SAFETY) */}
-          {activeTab === 'verification' && (
+          {activeTab === 'verification' && (() => {
+            const totalHostelPages = Math.max(1, Math.ceil(hostelsList.length / HOSTELS_PER_PAGE));
+            const safeHostelPage = Math.min(hostelPage, totalHostelPages);
+            const hostelStartIdx = (safeHostelPage - 1) * HOSTELS_PER_PAGE;
+            const pagedHostels = hostelsList.slice(hostelStartIdx, hostelStartIdx + HOSTELS_PER_PAGE);
+
+            return (
             <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-950 p-4 rounded-xl border border-slate-800">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-lg font-bold text-white">Hostel Physical Verification Queue</h2>
-                    <span className="text-[10px] bg-amber-950 text-amber-300 font-bold px-2 py-0.5 rounded border border-amber-800">
-                      8-Point Criteria Review
-                    </span>
+              <div className="flex flex-col gap-3 bg-slate-950 p-4 rounded-xl border border-slate-800">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center flex-wrap gap-2">
+                      <h2 className="text-lg font-bold text-white">Hostel Physical Verification Queue</h2>
+                      <span className="text-[10px] bg-amber-950 text-amber-300 font-bold px-2 py-0.5 rounded border border-amber-800">
+                        8-Point Criteria Review
+                      </span>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+                        isAdminOnline
+                          ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70'
+                          : 'bg-amber-950/70 text-amber-300 border-amber-800/70'
+                      }`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${isAdminOnline ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                        {isAdminOnline ? 'Live Sync' : 'Offline'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Audit submitted student accommodation listings before awarding verified badges •{' '}
+                      <span className="text-amber-300 font-semibold">{hostelQueueCounts.pending} Pending</span> /{' '}
+                      <span className="text-slate-300 font-semibold">{hostelQueueCounts.total} Total</span>
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-400">Audit submitted student accommodation listings before awarding verified badges</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => setActiveTab('video_verification')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-950/80 hover:bg-indigo-900 text-indigo-300 border border-indigo-800 rounded-lg text-xs font-bold transition-all cursor-pointer shadow-sm"
+                    >
+                      <Video className="w-3.5 h-3.5 text-indigo-400" />
+                      <span>4K Video Queue ({videoQueueCounts.pending})</span>
+                    </button>
+
+                    <button
+                      onClick={() => fetchAdminHostels()}
+                      className="p-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-300 hover:text-white transition-colors cursor-pointer"
+                      title="Refresh verification queue"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${hostelsLoading ? 'animate-spin' : ''}`} />
+                    </button>
+
+                    <select
+                      value={hostelFilter}
+                      onChange={(e) => setHostelFilter(e.target.value)}
+                      className="bg-slate-900 border border-slate-700 text-xs text-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 font-medium"
+                    >
+                      <option value="all">All Verification States ({hostelQueueCounts.total})</option>
+                      <option value="PENDING_REVIEW">Pending Review ({hostelQueueCounts.pending})</option>
+                      <option value="APPROVED">Approved / Verified ({hostelQueueCounts.approved})</option>
+                      <option value="REJECTED">Rejected ({hostelQueueCounts.rejected})</option>
+                    </select>
+
+                    <button
+                      onClick={() => openClearanceModal('verification')}
+                      className="flex items-center gap-1.5 bg-rose-950/60 hover:bg-rose-900 border border-rose-700/60 text-rose-300 text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                      title="Permanently Clear Verification Records"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Clear Verification</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => setActiveTab('video_verification')}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-950/80 hover:bg-indigo-900 text-indigo-300 border border-indigo-800 rounded-lg text-xs font-bold transition-all cursor-pointer shadow-sm"
-                  >
-                    <Video className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>4K Video Queue ({videosList.filter(v => !v.isVerified).length})</span>
-                  </button>
 
-                  <select
-                    value={hostelFilter}
-                    onChange={(e) => setHostelFilter(e.target.value)}
-                    className="bg-slate-900 border border-slate-700 text-xs text-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 font-medium"
-                  >
-                    <option value="all">All Verification States</option>
-                    <option value="PENDING_REVIEW">Pending Review ({hostelsList.filter(h => h.verificationStatus === 'PENDING_REVIEW').length})</option>
-                    <option value="APPROVED">Approved / Verified ({hostelsList.filter(h => h.verificationStatus === 'APPROVED').length})</option>
-                    <option value="REJECTED">Rejected</option>
-                  </select>
-
-                  <button
-                    onClick={() => openClearanceModal('verification')}
-                    className="flex items-center gap-1.5 bg-rose-950/60 hover:bg-rose-900 border border-rose-700/60 text-rose-300 text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
-                    title="Permanently Clear Verification Records"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Clear Verification</span>
-                  </button>
+                {/* Hostel Verification Search Bar (searches across ALL records, not just current page) */}
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    data-testid="hostel-verification-search"
+                    value={hostelSearchQuery}
+                    onChange={(e) => setHostelSearchQuery(e.target.value)}
+                    placeholder="Search hostel name, agent name, location, address, or status..."
+                    className="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl pl-9 pr-9 py-2 text-xs text-white placeholder:text-slate-400 focus:outline-none"
+                  />
+                  {hostelSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setHostelSearchQuery('')}
+                      aria-label="Clear hostel search"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {hostelsList.length === 0 ? (
+              {hostelsError && (
+                <div className="bg-rose-950/50 border border-rose-800 rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs text-rose-200">
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{hostelsError}</span>
+                  </span>
+                  <button
+                    onClick={() => fetchAdminHostels()}
+                    className="px-3 py-1 bg-rose-700 hover:bg-rose-600 text-white font-bold rounded-lg cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {hostelsLoading && hostelsList.length === 0 ? (
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-12 text-center space-y-2">
+                  <RefreshCw className="w-8 h-8 text-emerald-400 mx-auto animate-spin" />
+                  <p className="text-xs text-slate-400">Loading hostel verification queue...</p>
+                </div>
+              ) : hostelsList.length === 0 ? (
                 <div className="bg-slate-950 border border-slate-800 rounded-2xl p-12 text-center space-y-3">
                   <ShieldCheck className="w-10 h-10 text-emerald-500 mx-auto" />
-                  <h3 className="text-sm font-bold text-white">Verification Queue Clean</h3>
+                  <h3 className="text-sm font-bold text-white">
+                    {debouncedHostelSearch ? 'No Matching Hostels Found' : 'Verification Queue Clean'}
+                  </h3>
                   <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                    All hostel accommodation listings have been reviewed and verified.
+                    {debouncedHostelSearch
+                      ? `No hostels match "${debouncedHostelSearch}" under the current filter.`
+                      : 'All hostel accommodation listings have been reviewed and verified.'}
                   </p>
+                  {debouncedHostelSearch && (
+                    <button
+                      onClick={() => setHostelSearchQuery('')}
+                      className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      Clear Search
+                    </button>
+                  )}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {hostelsList.map((h) => (
-                    <div key={h.id} className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden flex flex-col justify-between shadow-xl">
+                <>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4" data-testid="hostel-verification-grid">
+                  {pagedHostels.map((h) => (
+                    <div key={h.id} data-hostel-id={h.id} className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden flex flex-col justify-between shadow-xl">
                       <div>
                         <div className="h-36 bg-slate-900 relative">
                           <img 
@@ -2089,8 +2391,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           <p className="text-xs font-bold text-emerald-400">
                             {formatNaira(Number((h as any).rentAmount ?? (h as any).priceSummary?.rentAmount ?? 200000))} / year
                           </p>
-                          <div className="text-[10px] text-slate-400 pt-2 border-t border-slate-900">
-                            Provider: <span className="text-white font-semibold">{h.provider?.name || (h.provider as any)?.businessName || 'Verified Agent'}</span> ({h.provider?.phone || 'No phone'})
+                          <div className="text-[10px] text-slate-400 pt-2 border-t border-slate-900 space-y-0.5">
+                            <div>
+                              Provider: <span className="text-white font-semibold">{h.provider?.name || (h.provider as any)?.businessName || 'Verified Agent'}</span> ({h.provider?.phone || 'No phone'})
+                            </div>
+                            {((h as any).submittedAt || h.createdAt) && (
+                              <div className="text-slate-500 font-mono">
+                                Submitted: {new Date((h as any).submittedAt || h.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                              </div>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2107,78 +2416,144 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     </div>
                   ))}
                 </div>
+
+                {/* Pagination Bar */}
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-xs text-slate-400">
+                  <span>
+                    Showing <strong className="text-slate-200">{hostelStartIdx + 1}–{Math.min(hostelStartIdx + HOSTELS_PER_PAGE, hostelsList.length)}</strong> of <strong className="text-slate-200">{hostelsList.length}</strong> hostels
+                  </span>
+                  {totalHostelPages > 1 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        disabled={safeHostelPage <= 1}
+                        onClick={() => setHostelPage(p => Math.max(1, p - 1))}
+                        className="px-3 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-200 disabled:opacity-40 cursor-pointer"
+                      >
+                        Previous
+                      </button>
+                      <span className="text-slate-300 font-mono">Page {safeHostelPage} of {totalHostelPages}</span>
+                      <button
+                        disabled={safeHostelPage >= totalHostelPages}
+                        onClick={() => setHostelPage(p => Math.min(totalHostelPages, p + 1))}
+                        className="px-3 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-200 disabled:opacity-40 cursor-pointer"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
+                </div>
+                </>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* TAB 5B: PROPERTY 4K VIDEO TOURS VERIFICATION QUEUE */}
           {activeTab === 'video_verification' && (() => {
-            const pendingCount = videosList.filter(v => (v.status ? v.status === 'PENDING' : !v.isVerified)).length;
-            const verifiedCount = videosList.filter(v => (v.status ? v.status === 'VERIFIED' : v.isVerified === 1)).length;
-            const rejectedCount = videosList.filter(v => (v.status ? v.status === 'REJECTED' : (v.isVerified === 0 && (v.verificationNotes || v.rejection_reason)))).length;
-
-            const filteredVideos = videosList.filter(v => {
-              const isPending = v.status ? v.status === 'PENDING' : !v.isVerified;
-              const isApproved = v.status ? v.status === 'VERIFIED' : v.isVerified === 1;
-              const isRejected = v.status ? v.status === 'REJECTED' : (v.isVerified === 0 && (v.verificationNotes || v.rejection_reason));
-              if (videoFilter === 'PENDING') return isPending;
-              if (videoFilter === 'APPROVED' || videoFilter === 'VERIFIED') return isApproved;
-              if (videoFilter === 'REJECTED') return isRejected;
-              return true;
-            });
+            const totalVideoPages = Math.max(1, Math.ceil(videosList.length / VIDEOS_PER_PAGE));
+            const safeVideoPage = Math.min(videoPage, totalVideoPages);
+            const videoStartIdx = (safeVideoPage - 1) * VIDEOS_PER_PAGE;
+            const pagedVideos = videosList.slice(videoStartIdx, videoStartIdx + VIDEOS_PER_PAGE);
 
             return (
               <div className="space-y-4">
                 {/* Header & Controls */}
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-950 p-5 rounded-2xl border border-slate-800 shadow-xl">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Video className="w-5 h-5 text-indigo-400" />
-                      <h2 className="text-lg font-bold text-white">4K Property Video Walkthroughs Queue</h2>
-                      <span className="text-[10px] bg-indigo-950 text-indigo-300 font-bold px-2 py-0.5 rounded border border-indigo-800">
-                        Trust & Safety Video Review
-                      </span>
+                <div className="flex flex-col gap-4 bg-slate-950 p-5 rounded-2xl border border-slate-800 shadow-xl">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div>
+                      <div className="flex items-center flex-wrap gap-2">
+                        <Video className="w-5 h-5 text-indigo-400" />
+                        <h2 className="text-lg font-bold text-white">4K Property Video Walkthroughs Queue</h2>
+                        <span className="text-[10px] bg-indigo-950 text-indigo-300 font-bold px-2 py-0.5 rounded border border-indigo-800">
+                          Trust & Safety Video Review
+                        </span>
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+                          isAdminOnline
+                            ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70'
+                            : 'bg-amber-950/70 text-amber-300 border-amber-800/70'
+                        }`}>
+                          <span className={`w-1.5 h-1.5 rounded-full ${isAdminOnline ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                          {isAdminOnline ? 'Live Sync' : 'Offline'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1">
+                        Review authentic uncut 4K video tours submitted by verified agents (newest first). Approved tours display the 4K Tour badge directly to students.
+                      </p>
                     </div>
-                    <p className="text-xs text-slate-400 mt-1">
-                      Review authentic uncut 4K video tours submitted by verified agents. Approved tours display the 4K Tour badge directly to students.
-                    </p>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={async () => {
+                          await fetchAdminVideos();
+                          onShowToast('Refreshed 4K video verification queue', 'info');
+                        }}
+                        className="p-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-slate-300 hover:text-white transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
+                        title="Refresh video list"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${videosLoading ? 'animate-spin' : ''}`} />
+                        <span className="hidden sm:inline">Refresh</span>
+                      </button>
+
+                      <button
+                        onClick={() => openClearanceModal('video_tours')}
+                        className="p-2 bg-amber-950/60 hover:bg-amber-900 border border-amber-700/60 rounded-xl text-amber-300 transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
+                        title="Permanently Clear 4K Video Tours Review Queue"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span className="hidden sm:inline">Clear Video Queue</span>
+                      </button>
+
+                      <button
+                        onClick={() => openClearanceModal('videos')}
+                        className="p-2 bg-rose-950/60 hover:bg-rose-900 border border-rose-700/60 rounded-xl text-rose-300 transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
+                        title="Permanently Clear All 4K Videos & Files"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span className="hidden sm:inline">Clear 4K Videos</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      onClick={async () => {
-                        const vRes = await api.admin.getVideos().catch(() => ({ videos: [] }));
-                        setVideosList(vRes?.videos || []);
-                        onShowToast('Refreshed 4K video verification queue', 'info');
-                      }}
-                      className="p-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-slate-300 hover:text-white transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
-                      title="Refresh video list"
-                    >
-                      <RefreshCw className="w-4 h-4" />
-                      <span className="hidden sm:inline">Refresh</span>
-                    </button>
-
-                    <button
-                      onClick={() => openClearanceModal('video_tours')}
-                      className="p-2 bg-amber-950/60 hover:bg-amber-900 border border-amber-700/60 rounded-xl text-amber-300 transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
-                      title="Permanently Clear 4K Video Tours Review Queue"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      <span className="hidden sm:inline">Clear Video Queue</span>
-                    </button>
-
-                    <button
-                      onClick={() => openClearanceModal('videos')}
-                      className="p-2 bg-rose-950/60 hover:bg-rose-900 border border-rose-700/60 rounded-xl text-rose-300 transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
-                      title="Permanently Clear All 4K Videos & Files"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      <span className="hidden sm:inline">Clear 4K Videos</span>
-                    </button>
+                  {/* 4K Videos Search Bar (searches across ALL video records in the database) */}
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      data-testid="video-queue-search"
+                      value={videoSearchQuery}
+                      onChange={(e) => setVideoSearchQuery(e.target.value)}
+                      placeholder="Search video title, hostel name, agent name, location, or status..."
+                      className="w-full bg-slate-900 border border-slate-700 focus:border-indigo-500 rounded-xl pl-9 pr-9 py-2 text-xs text-white placeholder:text-slate-400 focus:outline-none"
+                    />
+                    {videoSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setVideoSearchQuery('')}
+                        aria-label="Clear 4K video search"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Filter Pills with Counts */}
+                {videosError && (
+                  <div className="bg-rose-950/50 border border-rose-800 rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs text-rose-200">
+                    <span className="flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{videosError}</span>
+                    </span>
+                    <button
+                      onClick={() => fetchAdminVideos()}
+                      className="px-3 py-1 bg-rose-700 hover:bg-rose-600 text-white font-bold rounded-lg cursor-pointer shrink-0"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {/* Filter Pills with Authoritative Global Counts */}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     onClick={() => setVideoFilter('all')}
@@ -2189,7 +2564,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     }`}
                   >
                     <span>All Videos</span>
-                    <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-white/20">{videosList.length}</span>
+                    <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-white/20">{videoQueueCounts.total}</span>
                   </button>
 
                   <button
@@ -2203,7 +2578,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
                     <span>Pending Audit</span>
                     <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-amber-950 text-amber-300 border border-amber-800/60 font-mono">
-                      {pendingCount}
+                      {videoQueueCounts.pending}
                     </span>
                   </button>
 
@@ -2218,7 +2593,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>Verified & Live</span>
                     <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800/60 font-mono">
-                      {verifiedCount}
+                      {videoQueueCounts.verified}
                     </span>
                   </button>
 
@@ -2233,30 +2608,46 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <XCircle className="w-3.5 h-3.5" />
                     <span>Rejected</span>
                     <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-rose-950 text-rose-300 border border-rose-800/60 font-mono">
-                      {rejectedCount}
+                      {videoQueueCounts.rejected}
                     </span>
                   </button>
                 </div>
 
-                {filteredVideos.length === 0 ? (
+                {videosLoading && videosList.length === 0 ? (
+                  <div className="bg-slate-950 border border-slate-800 rounded-2xl p-12 text-center space-y-2">
+                    <RefreshCw className="w-8 h-8 text-indigo-400 mx-auto animate-spin" />
+                    <p className="text-xs text-slate-400">Loading 4K video verification queue...</p>
+                  </div>
+                ) : videosList.length === 0 ? (
                   <div className="bg-slate-950 border border-slate-800 rounded-2xl p-12 text-center space-y-3">
                     <Video className="w-12 h-12 text-indigo-500 mx-auto opacity-50" />
                     <h3 className="text-base font-bold text-white">No 4K Videos Found</h3>
                     <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                      {videoFilter === 'PENDING'
+                      {debouncedVideoSearch
+                        ? `No 4K videos match "${debouncedVideoSearch}" under the current filter.`
+                        : videoFilter === 'PENDING'
                         ? 'All uploaded 4K videos have been reviewed and audited.'
                         : 'No video tours match the current filter selection.'}
                     </p>
+                    {debouncedVideoSearch && (
+                      <button
+                        onClick={() => setVideoSearchQuery('')}
+                        className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-lg cursor-pointer"
+                      >
+                        Clear Search
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                    {filteredVideos.map((v) => {
-                      const isApproved = v.status === 'VERIFIED' || v.isVerified === 1;
-                      const isRejected = v.status === 'REJECTED' || (v.isVerified === 0 && (v.verificationNotes || v.rejection_reason));
-                      const isPending = !isApproved && !isRejected;
+                  <>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5" data-testid="video-queue-grid">
+                    {pagedVideos.map((v) => {
+                      const isApproved = v.status === 'VERIFIED' || (v.status == null && v.isVerified === 1);
+                      const isRejected = v.status === 'REJECTED';
+                      const submittedTs = v.submittedAt || v.uploadedAt || v.createdAt;
 
                       return (
-                        <div key={v.id} className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden flex flex-col justify-between shadow-xl hover:border-slate-700 transition-all">
+                        <div key={v.id} data-video-id={v.id} className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden flex flex-col justify-between shadow-xl hover:border-slate-700 transition-all">
                           <div>
                             {/* Video Viewport */}
                             <div className="h-48 bg-black relative">
@@ -2284,6 +2675,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                             <div className="p-4 space-y-3">
                               <div>
                                 <h3 className="font-bold text-white text-sm leading-snug">{v.propertyTitle || 'Hostel Property'}</h3>
+                                {v.caption && v.caption !== `${v.propertyTitle} 4K Walkthrough Tour` && (
+                                  <p className="text-[11px] text-indigo-300 font-medium truncate mt-0.5">{v.caption}</p>
+                                )}
                                 <p className="text-xs text-slate-400 flex items-center gap-1 mt-0.5">
                                   <MapPin className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                                   <span className="truncate">{v.propertyAddress || 'Ogbomoso LAUTECH Area'}</span>
@@ -2320,11 +2714,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                     <span className="text-slate-300 font-mono">{v.providerPhone}</span>
                                   </div>
                                 )}
-                                {v.createdAt && (
+                                {submittedTs && (
                                   <div className="flex items-center justify-between text-slate-500">
-                                    <span>Uploaded:</span>
+                                    <span>Submitted:</span>
                                     <span className="text-slate-300 font-mono text-[10px]">
-                                      {new Date(v.createdAt).toLocaleDateString()}
+                                      {new Date(submittedTs).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                                     </span>
                                   </div>
                                 )}
@@ -2399,6 +2793,33 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       );
                     })}
                   </div>
+
+                  {/* Pagination Bar */}
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-xs text-slate-400">
+                    <span>
+                      Showing <strong className="text-slate-200">{videoStartIdx + 1}–{Math.min(videoStartIdx + VIDEOS_PER_PAGE, videosList.length)}</strong> of <strong className="text-slate-200">{videosList.length}</strong> videos
+                    </span>
+                    {totalVideoPages > 1 && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          disabled={safeVideoPage <= 1}
+                          onClick={() => setVideoPage(p => Math.max(1, p - 1))}
+                          className="px-3 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-200 disabled:opacity-40 cursor-pointer"
+                        >
+                          Previous
+                        </button>
+                        <span className="text-slate-300 font-mono">Page {safeVideoPage} of {totalVideoPages}</span>
+                        <button
+                          disabled={safeVideoPage >= totalVideoPages}
+                          onClick={() => setVideoPage(p => Math.min(totalVideoPages, p + 1))}
+                          className="px-3 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-200 disabled:opacity-40 cursor-pointer"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  </>
                 )}
               </div>
             );

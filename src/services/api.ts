@@ -4746,35 +4746,84 @@ export const api = {
       return handleResponse(res);
     },
 
-    async getHostels(search?: string, status?: string, areaId?: string): Promise<{ hostels: AdminHostelItem[] }> {
-      let serverHostels: AdminHostelItem[] = [];
+    async getHostels(search?: string, status?: string, areaId?: string): Promise<{
+      hostels: AdminHostelItem[];
+      counts?: { total: number; pending: number; approved: number; rejected: number; moreInfo?: number };
+      totalFiltered?: number;
+    }> {
+      const cleanSearch = (search || '').trim();
+      const params = new URLSearchParams();
+      if (cleanSearch) params.append('search', cleanSearch);
+      if (status && status !== 'all' && status !== 'ALL') params.append('status', status);
+      if (areaId && areaId !== 'all') params.append('areaId', areaId);
+      const qs = params.toString();
+
       try {
-        const params = new URLSearchParams();
-        if (search) params.append('search', search);
-        if (status && status !== 'all') params.append('status', status);
-        if (areaId && areaId !== 'all') params.append('areaId', areaId);
-        const qs = params.toString();
         const res = await fetchUserDirectoryApi(`/admin/hostels${qs ? `?${qs}` : ''}`, {
-          headers: { ...getAuthHeader() }
+          headers: { ...getAuthHeader(), 'Cache-Control': 'no-cache' },
+          cache: 'no-store'
         });
         if (res.ok) {
           const json = await res.json();
-          if (json && Array.isArray(json.hostels)) serverHostels = json.hostels;
+          if (json && Array.isArray(json.hostels)) {
+            const safeList: AdminHostelItem[] = json.hostels
+              .filter((h: any) => h && h.verificationStatus !== 'DRAFT')
+              .map((h: any) => ({
+                id: h.id,
+                title: h.title || 'Hostel Accommodation',
+                slug: h.slug || h.id,
+                address: h.address || 'LAUTECH Area, Ogbomoso',
+                nearbyLandmark: h.nearbyLandmark || '',
+                distanceFromCampusKm: Number(h.distanceFromCampusKm) || 0.8,
+                propertyType: h.propertyType || 'SELF_CONTAIN',
+                genderPreference: h.genderPreference || 'ANY',
+                totalRooms: Number(h.totalRooms) || 1,
+                verificationStatus: h.verificationStatus || 'PENDING_REVIEW',
+                availabilityStatus: h.availabilityStatus || 'AVAILABLE',
+                completenessScore: h.completenessScore || 90,
+                coverImage: h.coverImage || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=80',
+                rentAmount: Number(h.rentAmount ?? h.priceSummary?.rentAmount ?? 200000),
+                totalMandatoryCost: Number(h.totalMandatoryCost ?? h.priceSummary?.totalMandatoryCost ?? 200000),
+                areaName: h.areaName || h.area?.name || 'Under G',
+                has4KVideo: Boolean(h.has4KVideo),
+                videoTourUrl: h.videoTourUrl || undefined,
+                videoVerificationStatus: h.videoVerificationStatus || 'NONE',
+                media: h.media || [],
+                provider: {
+                  name: h.provider?.name || h.provider?.businessName || 'Verified Agent',
+                  phone: h.provider?.phone || 'Not provided',
+                  email: h.provider?.email || ''
+                },
+                submittedAt: h.submittedAt || h.createdAt || null,
+                createdAt: h.createdAt || new Date().toISOString()
+              }));
+            return {
+              hostels: safeList,
+              counts: json.counts,
+              totalFiltered: typeof json.totalFiltered === 'number' ? json.totalFiltered : safeList.length
+            };
+          }
         }
-      } catch (err) {
-        console.warn('Backend getHostels offline, using local and fallback store:', err);
+        if (res.status === 401 || res.status === 403) {
+          throw new Error('Admin authorization required to access Hostel Verification Queue.');
+        }
+      } catch (err: any) {
+        if (err?.message?.includes('Admin authorization')) throw err;
+        console.warn('Backend getHostels unreachable, falling back to local cache:', err);
       }
 
-      // Always merge all local registered properties created by landlords!
-      const localProps = getLocalProperties('all');
+      // Offline-only fallback: exclude DRAFT records and sort descending by submission date
+      const localProps = getLocalProperties('all').filter(
+        p => p && p.verificationStatus !== 'DRAFT' && !String(p.id || '').startsWith('prop-test-')
+      );
       const convertedLocal: AdminHostelItem[] = localProps.map(p => {
         const rent = Number((p as any).rentAmount ?? p.priceSummary?.rentAmount ?? (p as any).pricing?.rentAmount ?? 200000);
         const totalCost = Number((p as any).totalMandatoryCost ?? p.priceSummary?.totalMandatoryCost ?? rent);
         const cover = p.coverImage || (p.media?.[0]?.url || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=80');
         const areaName = (p as any).areaName || (p as any).area?.name || 'Under G';
         const provName = p.provider?.name || (p.provider as any)?.businessName || (p as any).businessName || 'Verified Agent';
-        const provPhone = p.provider?.phone || (p as any).phone || '+234 800 000 0000';
-        const provEmail = (p.provider as any)?.email || (p as any).email || 'landlord@hostelease.ng';
+        const provPhone = p.provider?.phone || (p as any).phone || 'Not provided';
+        const provEmail = (p.provider as any)?.email || (p as any).email || '';
 
         return {
           id: p.id,
@@ -4793,68 +4842,38 @@ export const api = {
           rentAmount: rent,
           totalMandatoryCost: totalCost,
           areaName,
-          provider: {
-            name: provName,
-            phone: provPhone,
-            email: provEmail
-          },
+          provider: { name: provName, phone: provPhone, email: provEmail },
           createdAt: p.createdAt || new Date().toISOString()
         };
       });
 
-      const hostelMap = new Map<string, AdminHostelItem>();
-      [...serverHostels, ...convertedLocal].forEach(h => {
-        const safeH: AdminHostelItem = {
-          id: h.id,
-          title: h.title || 'Hostel Accommodation',
-          slug: h.slug || h.id,
-          address: h.address || 'LAUTECH Area, Ogbomoso',
-          nearbyLandmark: h.nearbyLandmark || '',
-          distanceFromCampusKm: Number(h.distanceFromCampusKm) || 0.8,
-          propertyType: h.propertyType || 'SELF_CONTAIN',
-          genderPreference: h.genderPreference || 'ANY',
-          totalRooms: Number(h.totalRooms) || 1,
-          verificationStatus: h.verificationStatus || 'PENDING_REVIEW',
-          availabilityStatus: h.availabilityStatus || 'AVAILABLE',
-          completenessScore: h.completenessScore || 90,
-          coverImage: h.coverImage || 'https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=1200&q=80',
-          rentAmount: Number((h as any).rentAmount ?? (h as any).priceSummary?.rentAmount ?? 200000),
-          totalMandatoryCost: Number((h as any).totalMandatoryCost ?? (h as any).priceSummary?.totalMandatoryCost ?? 200000),
-          areaName: h.areaName || (h as any).area?.name || 'Under G',
-          provider: {
-            name: h.provider?.name || (h.provider as any)?.businessName || 'Verified Agent',
-            phone: h.provider?.phone || '+234 800 000 0000',
-            email: h.provider?.email || 'landlord@hostelease.ng'
-          },
-          createdAt: h.createdAt || new Date().toISOString()
-        };
+      const counts = {
+        total: convertedLocal.length,
+        pending: convertedLocal.filter(h => h.verificationStatus === 'PENDING_REVIEW').length,
+        approved: convertedLocal.filter(h => h.verificationStatus === 'APPROVED').length,
+        rejected: convertedLocal.filter(h => h.verificationStatus === 'REJECTED').length
+      };
 
-        if (!hostelMap.has(safeH.id)) {
-          hostelMap.set(safeH.id, safeH);
-        }
-      });
-
-      let allHostels = Array.from(hostelMap.values());
-
-      if (search && search.trim()) {
-        const q = search.toLowerCase();
-        allHostels = allHostels.filter(h =>
+      let filtered = [...convertedLocal];
+      if (cleanSearch) {
+        const q = cleanSearch.toLowerCase();
+        filtered = filtered.filter(h =>
           h.title.toLowerCase().includes(q) ||
           h.areaName.toLowerCase().includes(q) ||
           h.provider.name.toLowerCase().includes(q) ||
-          h.address.toLowerCase().includes(q)
+          h.address.toLowerCase().includes(q) ||
+          String(h.verificationStatus || '').toLowerCase().replace(/_/g, ' ').includes(q)
         );
       }
-
-      if (status && status !== 'all') {
-        allHostels = allHostels.filter(h => h.verificationStatus === status);
+      if (status && status !== 'all' && status !== 'ALL') {
+        filtered = filtered.filter(h => h.verificationStatus === status);
       }
-
       if (areaId && areaId !== 'all') {
-        allHostels = allHostels.filter(h => (h as any).areaId === areaId || h.areaName.toLowerCase().includes(areaId.toLowerCase()));
+        filtered = filtered.filter(h => (h as any).areaId === areaId || h.areaName.toLowerCase().includes(areaId.toLowerCase()));
       }
+      filtered.sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0));
 
-      return { hostels: allHostels };
+      return { hostels: filtered, counts, totalFiltered: filtered.length };
     },
 
     async reviewHostelVerification(id: string, data: {
@@ -4887,39 +4906,65 @@ export const api = {
       };
     },
 
-    async getVideos(statusFilter?: string): Promise<{ videos: any[]; counts: { total: number; pending: number; verified: number; rejected: number } }> {
-      let serverVideos: any[] = [];
-      let counts = { total: 0, pending: 0, verified: 0, rejected: 0 };
+    async getVideos(statusFilter?: string, search?: string): Promise<{
+      videos: any[];
+      counts: { total: number; pending: number; verified: number; rejected: number };
+      totalFiltered?: number;
+    }> {
+      const params = new URLSearchParams();
+      if (statusFilter && statusFilter !== 'ALL' && statusFilter !== 'all') {
+        params.append('status', statusFilter);
+      }
+      const cleanSearch = (search || '').trim();
+      if (cleanSearch) {
+        params.append('search', cleanSearch);
+      }
+      const qs = params.toString();
+
       try {
-        const path = statusFilter && statusFilter !== 'ALL' && statusFilter !== 'all'
-          ? `/admin/videos?status=${encodeURIComponent(statusFilter)}`
-          : '/admin/videos';
-        const res = await fetchUserDirectoryApi(path, {
-          headers: { ...getAuthHeader() }
+        const res = await fetchUserDirectoryApi(`/admin/videos${qs ? `?${qs}` : ''}`, {
+          headers: { ...getAuthHeader(), 'Cache-Control': 'no-cache' },
+          cache: 'no-store'
         });
         if (res.ok) {
           const data = await res.json();
-          if (data && Array.isArray(data.videos)) serverVideos = data.videos;
-          if (data && data.counts) counts = data.counts;
+          if (data && Array.isArray(data.videos)) {
+            const counts = data.counts || {
+              total: data.videos.length,
+              pending: data.videos.filter((v: any) => v.status === 'PENDING').length,
+              verified: data.videos.filter((v: any) => v.status === 'VERIFIED').length,
+              rejected: data.videos.filter((v: any) => v.status === 'REJECTED').length
+            };
+            return {
+              videos: data.videos,
+              counts,
+              totalFiltered: typeof data.totalFiltered === 'number' ? data.totalFiltered : data.videos.length
+            };
+          }
         }
-      } catch (err) {
-        console.warn('Backend getVideos offline');
+        if (res.status === 401 || res.status === 403) {
+          throw new Error('Admin authorization required to access 4K Video Queue.');
+        }
+      } catch (err: any) {
+        if (err?.message?.includes('Admin authorization')) throw err;
+        console.warn('Backend getVideos unreachable, falling back to local cache:', err);
       }
 
-      // Merge local properties that contain 4K videos or walkthrough tours
-      const localProps = getLocalProperties('all');
-      const merged = [...serverVideos];
-      const existingPropIds = new Set(merged.map(v => v.propertyId || v.id));
-
+      // Offline-only fallback: exclude DRAFT properties and sort newest submitted first
+      const localProps = getLocalProperties('all').filter(
+        p => p && p.verificationStatus !== 'DRAFT' && !String(p.id || '').startsWith('prop-test-')
+      );
+      const fallback: any[] = [];
       for (const p of localProps) {
         const hasVid = p.has4KVideo || !!p.videoTourUrl || (p.media || []).some(m => m.mediaType === 'VIDEO' || m.category === 'VIDEO_WALKTHROUGH');
-        if (hasVid && !existingPropIds.has(p.id)) {
+        if (hasVid) {
           const vidMedia = (p.media || []).find(m => m.mediaType === 'VIDEO' || m.category === 'VIDEO_WALKTHROUGH');
-          const videoUrl = p.videoTourUrl || vidMedia?.url || '/uploads/sample_hostel_tour.mp4';
+          const videoUrl = p.videoTourUrl || vidMedia?.url;
+          if (!videoUrl) continue;
           const isAppr = p.videoVerificationStatus === 'APPROVED' ? 1 : 0;
           const status = isAppr ? 'VERIFIED' : (p as any).videoVerificationStatus === 'REJECTED' ? 'REJECTED' : 'PENDING';
 
-          merged.unshift({
+          fallback.push({
             id: vidMedia?.id || `vid-${p.id}`,
             propertyId: p.id,
             url: videoUrl,
@@ -4931,84 +4976,96 @@ export const api = {
             resolution: '3840x2160 (4K UHD)',
             width: 3840,
             height: 2160,
-            fileSize: 18500000,
-            duration: 90,
+            fileSize: 0,
+            duration: 0,
             verificationNotes: (p as any).videoVerificationNotes || null,
-            rejectionReason: (p as any).videoVerificationNotes || null,
+            rejectionReason: status === 'REJECTED' ? ((p as any).videoVerificationNotes || null) : null,
+            submittedAt: p.createdAt || new Date().toISOString(),
             createdAt: p.createdAt || new Date().toISOString(),
             uploadedAt: p.createdAt || new Date().toISOString(),
             propertyTitle: p.title,
             propertyAddress: p.address,
+            areaName: (p as any).areaName || p.area?.name || '',
             providerName: p.provider?.name || 'Verified Agent',
-            providerEmail: (p as any).providerEmail || (p.provider as any)?.email || 'landlord@hostelease.ng',
-            providerPhone: p.provider?.phone || '08012345678'
+            providerEmail: (p as any).providerEmail || (p.provider as any)?.email || '',
+            providerPhone: p.provider?.phone || ''
           });
-          existingPropIds.add(p.id);
         }
       }
 
-      if (counts.total === 0 && merged.length > 0) {
-        counts = {
-          total: merged.length,
-          pending: merged.filter(v => v.status === 'PENDING' || !v.isVerified).length,
-          verified: merged.filter(v => v.status === 'VERIFIED' || v.isVerified === 1).length,
-          rejected: merged.filter(v => v.status === 'REJECTED' || (v.isVerified === 0 && (v.verificationNotes || v.rejectionReason))).length
-        };
-      }
+      const counts = {
+        total: fallback.length,
+        pending: fallback.filter(v => v.status === 'PENDING').length,
+        verified: fallback.filter(v => v.status === 'VERIFIED').length,
+        rejected: fallback.filter(v => v.status === 'REJECTED').length
+      };
 
-      return { videos: merged, counts };
+      let filtered = [...fallback];
+      if (statusFilter && statusFilter !== 'ALL' && statusFilter !== 'all') {
+        const sf = statusFilter.toUpperCase();
+        filtered = filtered.filter(v => (sf === 'APPROVED' ? v.status === 'VERIFIED' : v.status === sf));
+      }
+      if (cleanSearch) {
+        const q = cleanSearch.toLowerCase();
+        filtered = filtered.filter(v =>
+          String(v.caption || '').toLowerCase().includes(q) ||
+          String(v.propertyTitle || '').toLowerCase().includes(q) ||
+          String(v.providerName || '').toLowerCase().includes(q) ||
+          String(v.status || '').toLowerCase().includes(q)
+        );
+      }
+      filtered.sort((a, b) => (Date.parse(b.submittedAt || b.createdAt || '') || 0) - (Date.parse(a.submittedAt || a.createdAt || '') || 0));
+
+      return { videos: filtered, counts, totalFiltered: filtered.length };
     },
 
     async verifyVideo(id: string, status: 'APPROVED' | 'REJECTED' = 'APPROVED', notes?: string): Promise<{ success: boolean; message: string; isVerified: number }> {
+      const res = await fetchUserDirectoryApi(`/admin/videos/${encodeURIComponent(id)}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ status, notes })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Failed to update video status (HTTP ${res.status})`);
+      }
+      const json = await res.json();
+      updateLocalPropertyVideoStatus(id, status, notes);
+      window.dispatchEvent(new CustomEvent('hostel_ease_video_updated'));
+      return json;
+    },
+
+    async rejectVideo(id: string, rejectionReason: string): Promise<{ success: boolean; message: string; isVerified: number; rejectionReason?: string }> {
+      const res = await fetchUserDirectoryApi(`/admin/videos/${encodeURIComponent(id)}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        body: JSON.stringify({ status: 'REJECTED', notes: rejectionReason, rejectionReason })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Failed to reject video (HTTP ${res.status})`);
+      }
+      const json = await res.json();
+      updateLocalPropertyVideoStatus(id, 'REJECTED', rejectionReason);
+      window.dispatchEvent(new CustomEvent('hostel_ease_video_updated'));
+      return json;
+    },
+
+    async approveVideoWalkthrough(id: string): Promise<{ message: string; success: boolean }> {
       try {
         const res = await fetchUserDirectoryApi(`/admin/videos/${encodeURIComponent(id)}/verify`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
-          body: JSON.stringify({ status, notes })
+          body: JSON.stringify({ status: 'APPROVED' })
         });
         if (res.ok) {
           const json = await res.json();
-          updateLocalPropertyVideoStatus(id, status, notes);
+          updateLocalPropertyVideoStatus(id, 'APPROVED');
+          window.dispatchEvent(new CustomEvent('hostel_ease_video_updated'));
           return json;
         }
-      } catch (err) {
-        console.warn('Backend verifyVideo offline, persisting locally:', err);
-      }
+      } catch {}
 
-      updateLocalPropertyVideoStatus(id, status, notes);
-      return {
-        success: true,
-        message: status === 'APPROVED' ? 'Property 4K Video Tour verified and published' : 'Video tour rejected with feedback notes',
-        isVerified: status === 'APPROVED' ? 1 : 0
-      };
-    },
-
-    async rejectVideo(id: string, rejectionReason: string): Promise<{ success: boolean; message: string; isVerified: number; rejectionReason?: string }> {
-      try {
-        const res = await fetch(`${API_BASE}/admin/videos/${id}/reject`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
-          body: JSON.stringify({ rejectionReason })
-        });
-        if (res.ok) {
-          const json = await res.json();
-          updateLocalPropertyVideoStatus(id, 'REJECTED', rejectionReason);
-          return json;
-        }
-      } catch (err) {
-        console.warn('Backend rejectVideo offline, persisting locally:', err);
-      }
-
-      updateLocalPropertyVideoStatus(id, 'REJECTED', rejectionReason);
-      return {
-        success: true,
-        message: 'Video tour rejected with feedback notes',
-        isVerified: 0,
-        rejectionReason
-      };
-    },
-
-    async approveVideoWalkthrough(id: string): Promise<{ message: string; success: boolean }> {
       try {
         const res = await fetch(`${API_BASE}/admin/properties/${id}/video/approve`, {
           method: 'POST',
@@ -5053,6 +5110,20 @@ export const api = {
     },
 
     async rejectVideoWalkthrough(id: string, reason?: string): Promise<{ message: string; success: boolean }> {
+      try {
+        const res = await fetchUserDirectoryApi(`/admin/videos/${encodeURIComponent(id)}/reject`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+          body: JSON.stringify({ status: 'REJECTED', notes: reason, rejectionReason: reason })
+        });
+        if (res.ok) {
+          const json = await res.json();
+          updateLocalPropertyVideoStatus(id, 'REJECTED', reason);
+          window.dispatchEvent(new CustomEvent('hostel_ease_video_updated'));
+          return json;
+        }
+      } catch {}
+
       try {
         const res = await fetch(`${API_BASE}/admin/properties/${id}/video/reject`, {
           method: 'POST',

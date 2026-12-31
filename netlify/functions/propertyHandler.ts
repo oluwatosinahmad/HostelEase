@@ -56,6 +56,7 @@ export interface DurablePropertyRecord {
   providerPhone: string;
   providerEmail: string;
   providerAvatar?: string | null;
+  submittedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -83,9 +84,16 @@ export interface DurableVideoRecord {
   isVerified: number;
   verificationNotes: string | null;
   rejectionReason: string | null;
+  submittedAt?: string;
   createdAt: string;
   uploadedAt: string;
   updatedAt: string;
+}
+
+function safeTimestampMs(value?: string | null): number {
+  if (!value || typeof value !== 'string') return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 export interface PropertyHandlerDeps {
@@ -272,7 +280,9 @@ function toAdminHostelItem(p: DurablePropertyRecord): any {
       phone: p.providerPhone || 'Not provided',
       email: p.providerEmail || ''
     },
-    createdAt: p.createdAt
+    submittedAt: p.submittedAt || p.createdAt,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt
   };
 }
 
@@ -375,6 +385,7 @@ async function upsertVideoRecordForProperty(
     isVerified: 0,
     verificationNotes: null,
     rejectionReason: null,
+    submittedAt: nowIso,
     createdAt: existingIdx >= 0 ? videos[existingIdx].createdAt : nowIso,
     uploadedAt: nowIso,
     updatedAt: nowIso
@@ -804,6 +815,11 @@ export async function handlePropertyAndVideoRequest(
       providerPhone: authUser.phone || '',
       providerEmail: authUser.email,
       providerAvatar: authUser.avatarUrl || null,
+      submittedAt: isDraft
+        ? (existingByDraftIdx >= 0 ? durableProps[existingByDraftIdx].submittedAt : undefined)
+        : (existingByDraftIdx >= 0 && durableProps[existingByDraftIdx].verificationStatus !== 'DRAFT'
+            ? (durableProps[existingByDraftIdx].submittedAt || nowIso)
+            : nowIso),
       createdAt: existingByDraftIdx >= 0 ? durableProps[existingByDraftIdx].createdAt : nowIso,
       updatedAt: nowIso
     };
@@ -929,6 +945,9 @@ export async function handlePropertyAndVideoRequest(
         videoThumbnailUrl: body.fourKVideo?.thumbnailUrl || existing.videoThumbnailUrl || coverImg,
         videoVerificationStatus: has4KVideo ? (existing.videoVerificationStatus === 'APPROVED' && videoUrl === existing.videoTourUrl ? 'APPROVED' : 'PENDING_AUDIT') : 'NONE',
         verificationStatus: isDraft ? 'DRAFT' : 'PENDING_REVIEW',
+        submittedAt: !isDraft
+          ? (existing.verificationStatus === 'DRAFT' ? new Date().toISOString() : (existing.submittedAt || existing.createdAt || new Date().toISOString()))
+          : existing.submittedAt,
         updatedAt: new Date().toISOString()
       };
 
@@ -1017,6 +1036,7 @@ export async function handlePropertyAndVideoRequest(
       isVerified: 0,
       verificationNotes: null,
       rejectionReason: null,
+      submittedAt: nowIso,
       createdAt: nowIso,
       uploadedAt: nowIso,
       updatedAt: nowIso
@@ -1060,7 +1080,7 @@ export async function handlePropertyAndVideoRequest(
       const usersById = new Map(users.map((u) => [u.id, u]));
       const snapProps = normalizeSnapshotProperties(usersById);
 
-      // Durable properties ALWAYS take priority over snapshot and appear FIRST!
+      // Durable properties ALWAYS take priority over snapshot; DRAFT hostels are excluded from verification queue
       const mergedMap = new Map<string, DurablePropertyRecord>();
       for (const dp of durableProps) {
         if (dp.verificationStatus !== 'DRAFT') {
@@ -1068,25 +1088,43 @@ export async function handlePropertyAndVideoRequest(
         }
       }
       for (const sp of snapProps) {
-        if (!mergedMap.has(sp.id)) {
+        if (sp.verificationStatus !== 'DRAFT' && !sp.id.startsWith('prop-test-') && !mergedMap.has(sp.id)) {
           mergedMap.set(sp.id, sp);
         }
       }
+
+      const allEligible = Array.from(mergedMap.values());
+
+      // Authoritative global queue counts (never corrupted by search or status filters)
+      const counts = {
+        total: allEligible.length,
+        pending: allEligible.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length,
+        approved: allEligible.filter((p) => p.verificationStatus === 'APPROVED').length,
+        rejected: allEligible.filter((p) => p.verificationStatus === 'REJECTED').length,
+        moreInfo: allEligible.filter((p) => p.verificationStatus === 'MORE_INFO_REQUIRED').length
+      };
 
       const url = new URL(req.url);
       const search = (url.searchParams.get('search') || '').trim().toLowerCase();
       const status = (url.searchParams.get('status') || '').trim().toUpperCase();
       const areaId = (url.searchParams.get('areaId') || '').trim();
 
-      let list = Array.from(mergedMap.values());
+      let list = [...allEligible];
       if (search) {
-        list = list.filter(
-          (p) =>
-            p.title.toLowerCase().includes(search) ||
-            p.areaName.toLowerCase().includes(search) ||
-            p.providerName.toLowerCase().includes(search) ||
-            p.address.toLowerCase().includes(search)
-        );
+        list = list.filter((p) => {
+          const statusReadable = String(p.verificationStatus || '').toLowerCase().replace(/_/g, ' ');
+          return (
+            String(p.title || '').toLowerCase().includes(search) ||
+            String(p.areaName || '').toLowerCase().includes(search) ||
+            String(p.providerName || '').toLowerCase().includes(search) ||
+            String(p.providerEmail || '').toLowerCase().includes(search) ||
+            String(p.providerPhone || '').toLowerCase().includes(search) ||
+            String(p.address || '').toLowerCase().includes(search) ||
+            String(p.nearbyLandmark || '').toLowerCase().includes(search) ||
+            String(p.verificationStatus || '').toLowerCase().includes(search) ||
+            statusReadable.includes(search)
+          );
+        });
       }
       if (status && status !== 'ALL') {
         list = list.filter((p) => p.verificationStatus === status);
@@ -1095,15 +1133,14 @@ export async function handlePropertyAndVideoRequest(
         list = list.filter((p) => p.areaId === areaId || p.areaName.toLowerCase().includes(areaId.toLowerCase()));
       }
 
-      // Sort: PENDING_REVIEW at the very top, then newest first!
+      // Strict descending submission order using reliable server-generated timestamp (newest submitted first!)
       list.sort((a, b) => {
-        const aPending = a.verificationStatus === 'PENDING_REVIEW' ? 1 : 0;
-        const bPending = b.verificationStatus === 'PENDING_REVIEW' ? 1 : 0;
-        if (aPending !== bPending) return bPending - aPending;
-        return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+        const diff = safeTimestampMs(b.submittedAt || b.createdAt) - safeTimestampMs(a.submittedAt || a.createdAt);
+        if (diff !== 0) return diff;
+        return String(b.id).localeCompare(String(a.id));
       });
 
-      return jsonResponse({ hostels: list.map(toAdminHostelItem) }, 200);
+      return jsonResponse({ hostels: list.map(toAdminHostelItem), counts, totalFiltered: list.length }, 200);
     }
 
     // 5b. POST /api/admin/verification/properties/:id/review — Approve or Reject Hostel!
@@ -1162,19 +1199,34 @@ export async function handlePropertyAndVideoRequest(
 
     // 5c. GET /api/admin/videos — Real 4K Video Verification Queue!
     if (pathname === '/api/admin/videos' && req.method === 'GET') {
-      const [videos, durableProps] = await Promise.all([
+      const [videos, durableProps, users] = await Promise.all([
         loadDurableVideos(store),
-        loadDurableProperties(store)
+        loadDurableProperties(store),
+        loadUsers(store)
       ]);
+      const usersById = new Map(users.map((u) => [u.id, u]));
+      const snapProps = normalizeSnapshotProperties(usersById);
 
-      // Ensure any non-draft durable property with a 4K video is represented
-      const byPropId = new Set(videos.map((v) => v.propertyId));
-      const combined = [...videos];
+      // Deduplicate by propertyId (durable video records take highest priority, then durable properties, then snapshot properties)
+      const byPropId = new Set<string>();
+      const combined: DurableVideoRecord[] = [];
+
+      for (const v of videos) {
+        if (!v || !v.videoUrl) continue;
+        if (v.propertyId && byPropId.has(v.propertyId)) continue;
+        combined.push({
+          ...v,
+          submittedAt: v.submittedAt || v.uploadedAt || v.createdAt
+        });
+        if (v.propertyId) byPropId.add(v.propertyId);
+      }
+
       for (const p of durableProps) {
         if (p.verificationStatus !== 'DRAFT' && p.has4KVideo && p.videoTourUrl && !byPropId.has(p.id)) {
           const isApproved = p.videoVerificationStatus === 'APPROVED';
           const isRejected = p.videoVerificationStatus === 'REJECTED';
-          combined.unshift({
+          const subTs = p.submittedAt || p.createdAt;
+          combined.push({
             id: `vid-${p.id}`,
             propertyId: p.id,
             propertyTitle: p.title,
@@ -1197,61 +1249,130 @@ export async function handlePropertyAndVideoRequest(
             isVerified: isApproved ? 1 : 0,
             verificationNotes: p.videoVerificationNotes || null,
             rejectionReason: isRejected ? (p.videoVerificationNotes || null) : null,
+            submittedAt: subTs,
             createdAt: p.createdAt,
-            uploadedAt: p.updatedAt,
+            uploadedAt: subTs,
             updatedAt: p.updatedAt
           });
           byPropId.add(p.id);
         }
       }
 
-      const url = new URL(req.url);
-      const statusFilter = (url.searchParams.get('status') || '').trim().toUpperCase();
-      let filtered = combined;
-      if (statusFilter && statusFilter !== 'ALL') {
-        filtered = combined.filter((v) => v.status === statusFilter);
+      for (const sp of snapProps) {
+        if (sp.verificationStatus !== 'DRAFT' && !sp.id.startsWith('prop-test-') && sp.has4KVideo && sp.videoTourUrl && !byPropId.has(sp.id)) {
+          const isApproved = sp.videoVerificationStatus === 'APPROVED';
+          const isRejected = sp.videoVerificationStatus === 'REJECTED';
+          combined.push({
+            id: `vid-${sp.id}`,
+            propertyId: sp.id,
+            propertyTitle: sp.title,
+            propertyAddress: sp.address,
+            areaName: sp.areaName,
+            providerId: sp.providerId,
+            providerName: sp.providerName,
+            providerEmail: sp.providerEmail,
+            providerPhone: sp.providerPhone,
+            url: sp.videoTourUrl,
+            videoUrl: sp.videoTourUrl,
+            thumbnailUrl: sp.videoThumbnailUrl || sp.coverImage || DEFAULT_COVER_IMAGE,
+            caption: `${sp.title} 4K Walkthrough Tour`,
+            width: 3840,
+            height: 2160,
+            resolution: '3840×2160 (4K UHD)',
+            fileSize: 0,
+            duration: 0,
+            status: isApproved ? 'VERIFIED' : isRejected ? 'REJECTED' : 'PENDING',
+            isVerified: isApproved ? 1 : 0,
+            verificationNotes: null,
+            rejectionReason: null,
+            submittedAt: sp.createdAt,
+            createdAt: sp.createdAt,
+            uploadedAt: sp.createdAt,
+            updatedAt: sp.updatedAt
+          });
+          byPropId.add(sp.id);
+        }
       }
 
+      // Global authoritative counts computed across ALL database video records (unaffected by search/status filters)
+      const counts = {
+        total: combined.length,
+        pending: combined.filter((v) => v.status === 'PENDING').length,
+        verified: combined.filter((v) => v.status === 'VERIFIED').length,
+        rejected: combined.filter((v) => v.status === 'REJECTED').length
+      };
+
+      const url = new URL(req.url);
+      const statusFilter = (url.searchParams.get('status') || '').trim().toUpperCase();
+      const search = (url.searchParams.get('search') || '').trim().toLowerCase();
+
+      let filtered = [...combined];
+      if (statusFilter && statusFilter !== 'ALL') {
+        if (statusFilter === 'APPROVED' || statusFilter === 'VERIFIED') {
+          filtered = filtered.filter((v) => v.status === 'VERIFIED');
+        } else {
+          filtered = filtered.filter((v) => v.status === statusFilter);
+        }
+      }
+
+      if (search) {
+        filtered = filtered.filter((v) => {
+          const statusLabel = v.status === 'VERIFIED' ? 'verified approved live' : v.status === 'REJECTED' ? 'rejected' : 'pending audit';
+          return (
+            String(v.caption || '').toLowerCase().includes(search) ||
+            String(v.propertyTitle || '').toLowerCase().includes(search) ||
+            String(v.propertyAddress || '').toLowerCase().includes(search) ||
+            String(v.areaName || '').toLowerCase().includes(search) ||
+            String(v.providerName || '').toLowerCase().includes(search) ||
+            String(v.providerEmail || '').toLowerCase().includes(search) ||
+            String(v.providerPhone || '').toLowerCase().includes(search) ||
+            String(v.status || '').toLowerCase().includes(search) ||
+            statusLabel.includes(search)
+          );
+        });
+      }
+
+      // Strict descending submission order using reliable server-generated submittedAt timestamp (newest first!)
       filtered.sort((a, b) => {
-        const aP = a.status === 'PENDING' ? 1 : 0;
-        const bP = b.status === 'PENDING' ? 1 : 0;
-        if (aP !== bP) return bP - aP;
-        return Date.parse(b.uploadedAt || b.createdAt) - Date.parse(a.uploadedAt || a.createdAt);
+        const diff = safeTimestampMs(b.submittedAt || b.uploadedAt || b.createdAt) - safeTimestampMs(a.submittedAt || a.uploadedAt || a.createdAt);
+        if (diff !== 0) return diff;
+        return String(b.id).localeCompare(String(a.id));
       });
 
       return jsonResponse(
         {
           videos: filtered,
-          counts: {
-            total: combined.length,
-            pending: combined.filter((v) => v.status === 'PENDING').length,
-            verified: combined.filter((v) => v.status === 'VERIFIED').length,
-            rejected: combined.filter((v) => v.status === 'REJECTED').length
-          }
+          counts,
+          totalFiltered: filtered.length
         },
         200
       );
     }
 
-    // 5d. POST /api/admin/videos/:id/verify — Approve or Reject 4K Video!
-    const verifyVidMatch = pathname.match(/^\/api\/admin\/videos\/([^/]+)\/verify$/);
-    if (verifyVidMatch && req.method === 'POST') {
+    // 5d. POST /api/admin/videos/:id/verify OR /reject — Approve or Reject 4K Video!
+    const verifyVidMatch = pathname.match(/^\/api\/admin\/videos\/([^/]+)\/(verify|reject)$/);
+    if (verifyVidMatch && (req.method === 'POST' || req.method === 'PATCH')) {
       const vidId = decodeURIComponent(verifyVidMatch[1]);
+      const action = verifyVidMatch[2];
       let body: any = {};
       try {
         body = await req.json();
       } catch {}
-      const decision = String(body.status || 'APPROVED').toUpperCase() === 'REJECTED' ? 'REJECTED' : 'APPROVED';
-      const notes = body.notes ? String(body.notes) : null;
+      const decision =
+        action === 'reject' || String(body.status || 'APPROVED').toUpperCase() === 'REJECTED'
+          ? 'REJECTED'
+          : 'APPROVED';
+      const notes = body.notes || body.rejectionReason ? String(body.notes || body.rejectionReason) : null;
       const nowIso = new Date().toISOString();
 
-      const [videos, durableProps] = await Promise.all([
+      const [videos, durableProps, users] = await Promise.all([
         loadDurableVideos(store),
-        loadDurableProperties(store)
+        loadDurableProperties(store),
+        loadUsers(store)
       ]);
 
       let targetPropId: string | null = null;
-      const vIdx = videos.findIndex((v) => v.id === vidId || v.propertyId === vidId);
+      const vIdx = videos.findIndex((v) => v.id === vidId || v.propertyId === vidId || `vid-${v.propertyId}` === vidId);
       if (vIdx >= 0) {
         videos[vIdx] = {
           ...videos[vIdx],
@@ -1263,6 +1384,44 @@ export async function handlePropertyAndVideoRequest(
         };
         targetPropId = videos[vIdx].propertyId;
         await saveDurableVideos(store, videos);
+      } else {
+        // Also support approving/rejecting a video backed by a durable or snapshot property (promote to durableVideos so status persists!)
+        const usersById = new Map(users.map((u) => [u.id, u]));
+        const propMatch =
+          durableProps.find((p) => p.id === vidId || `vid-${p.id}` === vidId) ||
+          normalizeSnapshotProperties(usersById).find((p) => p.id === vidId || `vid-${p.id}` === vidId);
+        if (propMatch && propMatch.videoTourUrl) {
+          targetPropId = propMatch.id;
+          videos.unshift({
+            id: `vid-${propMatch.id}`,
+            propertyId: propMatch.id,
+            propertyTitle: propMatch.title,
+            propertyAddress: propMatch.address,
+            areaName: propMatch.areaName,
+            providerId: propMatch.providerId,
+            providerName: propMatch.providerName,
+            providerEmail: propMatch.providerEmail,
+            providerPhone: propMatch.providerPhone,
+            url: propMatch.videoTourUrl,
+            videoUrl: propMatch.videoTourUrl,
+            thumbnailUrl: propMatch.videoThumbnailUrl || propMatch.coverImage || DEFAULT_COVER_IMAGE,
+            caption: `${propMatch.title} 4K Walkthrough Tour`,
+            width: 3840,
+            height: 2160,
+            resolution: '3840×2160 (4K UHD)',
+            fileSize: 0,
+            duration: 0,
+            status: decision === 'APPROVED' ? 'VERIFIED' : 'REJECTED',
+            isVerified: decision === 'APPROVED' ? 1 : 0,
+            verificationNotes: notes,
+            rejectionReason: decision === 'REJECTED' ? notes : null,
+            submittedAt: propMatch.submittedAt || propMatch.createdAt,
+            createdAt: propMatch.createdAt,
+            uploadedAt: propMatch.submittedAt || propMatch.createdAt,
+            updatedAt: nowIso
+          });
+          await saveDurableVideos(store, videos);
+        }
       }
 
       const pIdx = durableProps.findIndex(
@@ -1285,7 +1444,8 @@ export async function handlePropertyAndVideoRequest(
             decision === 'APPROVED'
               ? 'Property 4K Video Tour approved and published!'
               : 'Video tour rejected with feedback sent to agent.',
-          isVerified: decision === 'APPROVED' ? 1 : 0
+          isVerified: decision === 'APPROVED' ? 1 : 0,
+          rejectionReason: decision === 'REJECTED' ? notes : undefined
         },
         200
       );

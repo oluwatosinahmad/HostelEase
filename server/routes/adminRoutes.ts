@@ -471,11 +471,27 @@ router.get(
       JOIN users u ON u.id = p.provider_id
       LEFT JOIN prices pr ON pr.property_id = p.id
       LEFT JOIN areas a ON a.id = p.area_id
-      WHERE 1=1
+      WHERE p.verification_status != 'DRAFT'
     `;
     const params: any[] = [];
 
-    if (status && status !== 'all') {
+    // Compute authoritative global counts across all non-draft hostels before applying search/status filters
+    const countRows = db.prepare(`
+      SELECT verification_status, COUNT(*) as cnt
+      FROM properties
+      WHERE verification_status != 'DRAFT'
+      GROUP BY verification_status
+    `).all() as Array<{ verification_status: string; cnt: number }>;
+    const counts = { total: 0, pending: 0, approved: 0, rejected: 0, moreInfo: 0 };
+    for (const row of countRows) {
+      counts.total += row.cnt;
+      if (row.verification_status === 'PENDING_REVIEW') counts.pending += row.cnt;
+      else if (row.verification_status === 'APPROVED') counts.approved += row.cnt;
+      else if (row.verification_status === 'REJECTED') counts.rejected += row.cnt;
+      else if (row.verification_status === 'MORE_INFO_REQUIRED') counts.moreInfo += row.cnt;
+    }
+
+    if (status && status !== 'all' && status !== 'ALL') {
       query += ' AND p.verification_status = ?';
       params.push(status);
     }
@@ -483,17 +499,28 @@ router.get(
       query += ' AND p.area_id = ?';
       params.push(areaId);
     }
-    if (search) {
-      query += ' AND (p.title LIKE ? OR p.address LIKE ? OR u.full_name LIKE ?)';
-      const s = `%${search}%`;
-      params.push(s, s, s);
+    const cleanSearch = typeof search === 'string' ? search.trim() : '';
+    if (cleanSearch) {
+      query += ` AND (
+        LOWER(p.title) LIKE LOWER(?) OR
+        LOWER(p.address) LIKE LOWER(?) OR
+        LOWER(COALESCE(a.name, '')) LIKE LOWER(?) OR
+        LOWER(COALESCE(p.nearby_landmark, '')) LIKE LOWER(?) OR
+        LOWER(COALESCE(u.full_name, '')) LIKE LOWER(?) OR
+        LOWER(REPLACE(p.verification_status, '_', ' ')) LIKE LOWER(?) OR
+        LOWER(p.verification_status) LIKE LOWER(?)
+      )`;
+      const s = `%${cleanSearch}%`;
+      params.push(s, s, s, s, s, s, s);
     }
 
-    query += ' ORDER BY p.created_at DESC LIMIT 100';
+    query += ' ORDER BY p.created_at DESC';
 
     const hostels = db.prepare(query).all(...params) as any[];
 
     res.json({
+      counts,
+      totalFiltered: hostels.length,
       hostels: hostels.map(h => {
         const mediaList = getHostelMediaForAdminStmt.all(h.id) as any[];
         const videoMedia = mediaList.find((m: any) => 
@@ -1430,23 +1457,46 @@ router.get(
 
       const counts = {
         total: fourKVideos.length,
-        pending: fourKVideos.filter(v => v.status === 'PENDING' || !v.isVerified).length,
-        verified: fourKVideos.filter(v => v.status === 'VERIFIED' || v.isVerified === 1).length,
-        rejected: fourKVideos.filter(v => v.status === 'REJECTED' || (v.isVerified === 0 && v.verificationNotes)).length
+        pending: fourKVideos.filter(v => v.status === 'PENDING').length,
+        verified: fourKVideos.filter(v => v.status === 'VERIFIED').length,
+        rejected: fourKVideos.filter(v => v.status === 'REJECTED').length
       };
 
-      let filtered = fourKVideos;
-      if (statusFilter !== 'ALL' && ['PENDING', 'VERIFIED', 'REJECTED'].includes(statusFilter)) {
+      const searchTerm = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+      let filtered = [...fourKVideos];
+      if (statusFilter !== 'ALL' && ['PENDING', 'VERIFIED', 'APPROVED', 'REJECTED'].includes(statusFilter)) {
         if (statusFilter === 'PENDING') {
-          filtered = fourKVideos.filter(v => v.status === 'PENDING' || !v.isVerified);
-        } else if (statusFilter === 'VERIFIED') {
-          filtered = fourKVideos.filter(v => v.status === 'VERIFIED' || v.isVerified === 1);
+          filtered = filtered.filter(v => v.status === 'PENDING');
+        } else if (statusFilter === 'VERIFIED' || statusFilter === 'APPROVED') {
+          filtered = filtered.filter(v => v.status === 'VERIFIED');
         } else if (statusFilter === 'REJECTED') {
-          filtered = fourKVideos.filter(v => v.status === 'REJECTED' || (v.isVerified === 0 && v.verificationNotes));
+          filtered = filtered.filter(v => v.status === 'REJECTED');
         }
       }
 
-      res.json({ videos: filtered, counts });
+      if (searchTerm) {
+        filtered = filtered.filter(v => {
+          const statusLabel = v.status === 'VERIFIED' ? 'verified approved live' : v.status === 'REJECTED' ? 'rejected' : 'pending audit';
+          return (
+            String(v.caption || '').toLowerCase().includes(searchTerm) ||
+            String(v.propertyTitle || '').toLowerCase().includes(searchTerm) ||
+            String(v.propertyAddress || '').toLowerCase().includes(searchTerm) ||
+            String(v.providerName || '').toLowerCase().includes(searchTerm) ||
+            String(v.status || '').toLowerCase().includes(searchTerm) ||
+            statusLabel.includes(searchTerm)
+          );
+        });
+      }
+
+      const toMs = (val?: string | null) => {
+        if (!val) return 0;
+        const t = Date.parse(val);
+        return Number.isFinite(t) ? t : 0;
+      };
+      filtered.sort((a, b) => toMs(b.uploadedAt || b.createdAt) - toMs(a.uploadedAt || a.createdAt));
+
+      res.json({ videos: filtered, counts, totalFiltered: filtered.length });
     } catch (err: any) {
       console.error('Failed to fetch video verification queue:', err);
       res.status(500).json({ error: 'Failed to fetch video verification queue' });
